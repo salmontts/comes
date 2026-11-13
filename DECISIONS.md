@@ -1,0 +1,254 @@
+# COMES: REJESTR DECYZJI ARCHITEKTONICZNYCH (ADR)
+
+> Rozstrzygnięcia ryzyk z sekcji 4 `CONVERSATION_CHRONICLE_AND_HANDOFF.md`.
+> Data: 10 listopada 2026 r. Status każdej decyzji: **Przyjęta**, chyba że zaznaczono inaczej.
+> Zasada nadrzędna: każda zewnętrzna zależność stoi za traitem, więc decyzja dotyczy *domyślnej implementacji*, nie zamyka drogi.
+
+---
+
+## ADR-001: Local-first
+
+**Decyzja:** Wszystko działa lokalnie domyślnie. Chmura (Claude, Gemini, hostowany Jev) to opcjonalne adaptery włączane w configu.
+
+**Backend lokalny:** wyłącznie demon Ollama (ADR-009).
+
+**Konsekwencje:**
+- Graf pamięci, historia i profil użytkownika **nigdy nie opuszczają maszyny**. Do modelu chmurowego trafia wyłącznie wycięty podgraf (esencja, max kilkaset tokenów) – zgodnie z lekcją z `HERMES_POSTMORTEM.md`.
+- System uruchamia się i jest użyteczny bez sieci (lokalny System 1 + lokalny model jako fallback System 2).
+- Każde wyjście danych do chmury jest jawne: core loguje, który provider dostał jaki kontekst (widoczne w panelu web).
+
+---
+
+## ADR-002: System 1 – kontrakt zgodny z TypeSafe, lokalny runtime domyślnie
+
+**Kontekst:** Jev (TypeSafe) to usługa hostowana, co łamało ADR-001. Istnieją jednak lokalne runtime'y modeli decyzyjnych wystawiające API zgodne z TypeSafe `/v1/systemone` (np. Ollaya, Kev) – zmiana providera sprowadza się do zmiany `base_url`.
+
+**Decyzja:** `comes-system1` definiuje trait `Decider` z implementacjami:
+1. `RuleDecider` – Warstwa 0, czyste heurystyki w Rust (< 1 ms). Działa zawsze, bez żadnego modelu.
+2. `SystemOneHttpDecider` – klient kontraktu TypeSafe-compatible z konfigurowalnym `base_url`: domyślnie lokalny runtime (localhost), opcjonalnie hostowany Jev.
+3. (Później) `CandleDecider` – mały klasyfikator in-process w `candle`, jeśli HTTP do localhost okaże się za wolne.
+
+**Kaskada:** `RuleDecider` → (jeśli niepewny) model decyzyjny → (jeśli trzeba) System 2. Brak/awaria modelu decyzyjnego = degradacja do reguł, nigdy blokada.
+
+**Do weryfikacji w Etapie 2:** rzeczywiste opóźnienie i kalibracja lokalnego runtime'u na Apple Silicon (deklaracje producentów nie są pomiarem). Budżet: p95 < 50 ms.
+
+**Realizacja (Etap 2, 10.11.2026):**
+- `comes-system1` nie zależy od grafu ani silnika. Zna pytania zamknięte (`Question`) i warstwy (`Decider`), a funkcja `cascade` pyta je po kolei. Pytania i reguły właściwe dla COMES są w `comes-core::router`.
+- Trait przyjmuje kilka pytań naraz, bo API decyzyjne odpowiada na wiele pytań w jednym zapytaniu.
+- **Korekta kontraktu:** według dokumentacji endpoint to `POST {base_url}/decisions` z polami `model`, `state`, `questions` (typ `choice`, `criteria` jako mapa odpowiedź → opis), a nie `/v1/systemone`. Odpowiedź: `answers.<klucz>.choice` i `.confidence`. Klient nazywa się `HttpDecider`.
+- Między regułami a modelem decyzyjnym jest warstwa „graf”: trafienie zdania w nazwę węzła rozstrzyga, że pamięć jest potrzebna.
+- Router wybiera alias modelu z `[router] fast / deep`. Domyślnie oba to `local`, więc automatyczny routing nie wysyła niczego do chmury, dopóki użytkownik sam nie wpisze tam modelu chmurowego. Zapytania do modelu decyzyjnego pod adresem innym niż lokalny trafiają do `outbound.log`.
+- `forget` jest rozpoznawane, ale nie wykonywane automatycznie (operacja nieodwracalna).
+- **Pomiar:** reguły i graf: p95 poniżej 1 ms przy 5000 węzłów. Narzut klienta HTTP na atrapie: p95 0,19 ms.
+- **Nadal otwarte:** opóźnienie i kalibracja prawdziwego modelu decyzyjnego. Żaden lokalny runtime nie jest zainstalowany, a strony z instrukcją instalacji Ollaya nie udało się odczytać. `CandleDecider` nie powstał.
+
+---
+
+## ADR-003: Magazyn grafu na MVP – `petgraph` + SQLite
+
+**Kontekst:**
+- **Kùzu odpada** – repozytorium zarchiwizowane w październiku 2025 (ostatnie wydanie 0.11.3), utrzymanie przeszło na forki społecznościowe.
+- SurrealDB embedded jest aktywnie rozwijany, ale ciężki kompilacyjnie i pamięciowo jak na MVP.
+
+**Decyzja:**
+- Trwałość: SQLite przez `rusqlite` (tabele `nodes`, `edges`, `node_props`; migracje w kodzie).
+- Obliczenia: `petgraph` w pamięci – k-hop traversal, BFS, spreading activation.
+- Wszystko za traitem `GraphStore`, aby później można było podmienić backend (SurrealDB, LadybugDB) bez zmian w core.
+
+**Dwa grafy:** jeden plik SQLite, rozróżnienie przez etykietę przestrzeni (`project` / `user`) na węzłach; krawędzie między grafami dozwolone (np. `User -[prefers]-> Tech`).
+
+**Wektory:** poza MVP. Gdy będą potrzebne – rozszerzenie `sqlite-vec` w tym samym pliku.
+
+**Spreading Activation – definicja robocza:** start z węzłów dopasowanych do zapytania (aktywacja 1.0), propagacja po krawędziach z mnożnikiem `waga_krawędzi × decay` (np. 0.5), odcięcie poniżej progu lub po `k` skokach; do kontekstu trafia top-N węzłów wg aktywacji, z twardym limitem tokenów.
+
+---
+
+## ADR-004: IPC – Unix Domain Socket + JSON-RPC 2.0
+
+**Decyzja:** Nakładki (Surfaces) to osobne procesy łączące się z `comes-core` przez Unix socket, protokół JSON-RPC 2.0 z ramkowaniem (newline-delimited lub length-prefixed).
+
+**Uzasadnienie:** izolacja awarii (padnięta nakładka nie kładzie core), nakładki w dowolnym języku (wtyczka PyCharm w Kotlinie/Pythonie, TUI w Rust), łatwe debugowanie (`socat`).
+
+**Szczegóły:**
+- **Ścieżka gniazda: nie `/tmp/comes.sock`.** `/tmp` jest współdzielony między użytkownikami. Zamiast tego `~/Library/Application Support/comes/comes.sock` (macOS) z uprawnieniami `0600` na pliku i `0700` na katalogu.
+- **Dynamic Handshake:** pierwsze wywołanie `surface.register { name, instructions, tools[] }`; narzędzia opisane schematem zgodnym z MCP. Rozłączenie gniazda = automatyczne wyrejestrowanie narzędzi i zwolnienie pamięci.
+- Streaming odpowiedzi LLM: notyfikacje JSON-RPC (`session.delta`).
+- Cap'n Proto pozostaje opcją, jeśli profilowanie pokaże, że serializacja JSON jest wąskim gardłem (mało prawdopodobne przy tej skali).
+
+**Realizacja (10.11.2026):**
+- Crate `comes-ipc`. Ramkowanie: jedna wiadomość JSON na linię, limit 1 MiB.
+- Metody rdzenia są jedną funkcją `api::dispatch`. Woła ją demon, a CLI bez demona woła ją we własnym procesie, więc oba tryby mają ten sam kod i te same wyniki.
+- **CLI jest nakładką.** Gdy demon działa, CLI nie otwiera grafu, tylko łączy się z gniazdem. Powód: silnik trzyma kopię grafu w pamięci i drugi proces piszący do tego samego pliku by ją rozjechał.
+- Rejestr nakładek żyje w demonie. Wpis znika, gdy połączenie się kończy.
+- Cel handoffu `stdout` wywołany przez gniazdo zwraca treść do nakładki, zamiast pisać na wyjście demona.
+- Start: martwy plik gniazda jest usuwany, działający demon blokuje start drugiego. `SIGINT` i `SIGTERM` usuwają gniazdo.
+- Pomiar: decyzja routera przez gniazdo ma p95 0,04 ms. Cap'n Proto nie jest potrzebne.
+- **Nie zrobione:** `session.delta` (adaptery modeli nie strumieniują), wołanie zarejestrowanych narzędzi przez model, równoległa obsługa zapytań (silnik jest za jedną blokadą).
+
+---
+
+## ADR-005: ToolForge – szablon, test w UTM, poziom autonomii w configu
+
+**Decyzja:** ToolForge generuje serwery MCP **wyłącznie z szablonów** (scaffolding), kompiluje i testuje je w piaskownicy UTM. Rejestracja zależy od ustawienia:
+
+```toml
+[toolforge]
+autonomy = "confirm_diff"   # "confirm_diff" | "full_auto_in_sandbox"
+```
+
+- `confirm_diff` (**domyślnie**): COMES pokazuje podsumowanie – co wygenerował, wynik testów w UTM, diff i żądane uprawnienia – i czeka na `Y`.
+  > „Wygenerowałem narzędzie do Ghidry, przeszło testy w UTM, oto uprawnienia. Rejestrujemy? [Y/n]”
+- `full_auto_in_sandbox`: rejestracja automatyczna po zielonych testach.
+
+**Twarde zasady niezależne od trybu:**
+- Narzędzie deklaruje uprawnienia (sieć, system plików, procesy) w manifeście; core egzekwuje manifest.
+- W trybie `full_auto_in_sandbox` narzędzie **wykonuje się tylko wewnątrz UTM**, nigdy na hoście.
+- Zmiana kodu lub manifestu zarejestrowanego narzędzia = ponowna weryfikacja (hash w rejestrze).
+- Etap realizacji bez zmian: Etap 3.
+
+**Piaskownica – realizacja (10.11.2026):**
+- Crate `comes-sandbox`: trait `Sandbox` (`state`, `start`, `stop`, `exec`, `push`, `pull`) i `UtmSandbox` nad `utmctl`. ToolForge będzie korzystał z traitu, nie z UTM wprost.
+- **Tryb jednorazowy jest obowiązkowy:** start zawsze z `--disposable`. Polecenia idą tylko do maszyny uruchomionej tak przez COMES (znacznik `sandbox.session` w katalogu danych). Maszyna uruchomiona przez użytkownika jest odrzucana i nie jest zatrzymywana.
+- Znane ograniczenie znacznika: jeśli użytkownik zatrzyma maszynę i uruchomi ją ręcznie, zanim COMES zauważy zatrzymanie, znacznik zostanie uznany za aktualny.
+- `sandbox.vm` nie ma wartości domyślnej. Wybór maszyny należy do użytkownika i nie da się go zmienić przez gniazdo (ADR-010).
+- **Próba na żywo (10.11.2026, za zgodą użytkownika na jego maszynie „Windows”, UTM 5.0.8):** start z `--disposable` działa (proces QEMU ma `-snapshot`), `stop` działa. Maszyna nie ma agenta gościa, więc `exec` nie wykonał żadnego polecenia.
+- **Poprawki z próby:** `utmctl` zgłasza własne błędy na stderr z kodem wyjścia 0, więc sterownik rozpoznaje je po prefiksie `Error from event:` (wcześniej uznał maszynę bez agenta za gotową). `--hide` kończy się błędem -10004, więc start go nie używa. Gdy agent nie odpowie w `boot_timeout_s`, maszyna jest zatrzymywana.
+- **Nadal nie zweryfikowane:** udany `exec` (w tym to, czy `utmctl` przekazuje kod wyjścia polecenia w gościu) oraz `file push/pull`. Wymagają gościa z agentem.
+- **ToolForge nie powstał.**
+
+---
+
+## ADR-006: Budżet pamięci i wydajności (korekta „15–20 MB”)
+
+**Decyzja:** Cel 15–20 MB dotyczy **wyłącznie `comes-core` w spoczynku** – bez załadowanych modeli i bez aktywnych nakładek. Docelowo < 30 MB RSS przy pustym grafie; wzrost z rozmiarem grafu mierzony i raportowany.
+
+Modele lokalne (System 1, lokalny System 2) mają osobny, jawny budżet i działają w osobnych procesach/runtime'ach, ładowane na żądanie. Binarka core: cel < 50 MB.
+
+Metryki mierzone od Etapu 1 (RSS w spoczynku, czas startu, latencja decyzji System 1), a nie deklarowane.
+
+---
+
+## ADR-007: Modele System 2 – bez nazw na sztywno
+
+**Decyzja:** Dokumentacja i kod nie wymieniają konkretnych wersji modeli (np. „Claude 3.5 Sonnet”, „Gemini 1.5 Pro” – nieaktualne). `comes-llm` ma adaptery per provider (Anthropic, Google, OpenAI-compatible/Ollama/MLX), a model wybiera się w configu lub decyzją System 1.
+
+---
+
+## ADR-008: Lokalny panel web – `comes.localhost` zamiast `comes.ai`
+
+**Status:** Proponowana (do potwierdzenia).
+
+**Kontekst:** `comes.ai` to prawdziwa domena w publicznym TLD; nadpisanie w `/etc/hosts` działa, ale wymaga sudo, a przy braku wpisu (inna maszyna, reset pliku) przeglądarka trafi do obcego serwera.
+
+**Propozycja:** domyślnie `http://comes.localhost:<port>` – nazwy `*.localhost` są zarezerwowane dla pętli zwrotnej i współczesne przeglądarki rozwiązują je bez edycji `/etc/hosts`. Alias `comes.ai` przez `/etc/hosts` jako opcja dla chętnych. Serwer Axum nasłuchuje tylko na `127.0.0.1`.
+
+---
+
+## ADR-009: Lokalne modele wyłącznie przez Ollama
+
+**Źródło:** `NOTE_FOR_CLAUDE_POST_ANKIETA.md`, punkt B.
+
+**Decyzja:** Lokalny System 2 łączy się bezpośrednio z demonem Ollama (`http://localhost:11434/v1`, API zgodne z OpenAI). LM Studio nie jest wspierane. Adres jest konfigurowalny, ale innego lokalnego backendu nie utrzymujemy.
+
+**Relacja do ADR-002:** lokalny runtime modelu decyzyjnego (System 1) to osobna sprawa. Ollama obsługuje System 2. Czy da się w niej uruchomić także model decyzyjny, sprawdzimy w Etapie 2.
+
+---
+
+## ADR-010: Podgraf architektury własnej (System Subgraph)
+
+**Źródło:** notatka po ankiecie, punkt C.
+
+**Decyzja:** Graf zawiera trzecią przestrzeń `system` obok `project` i `user`. Opisuje moduły COMES, ich relacje, klucze konfiguracji i ścieżki plików systemowych, np. `(ComesCore) -[configured_by]-> (config.toml)`, `(ToolForge) -[has_flag]-> (toolforge.autonomy)`.
+
+- Podgraf jest **generowany przez core przy starcie** z rzeczywistej konfiguracji i rejestru modułów, a nie pisany ręcznie. Dzięki temu nie rozjedzie się z kodem.
+- COMES może zmieniać swój `config.toml` tylko przez typowane polecenie (np. `config.set`), a nie przez dowolną edycję pliku.
+
+**Twarda zasada bezpieczeństwa:** klucze zwiększające uprawnienia (`toolforge.autonomy`, dostęp do sieci, wyjście danych do chmury, sandbox) zmieniają się **wyłącznie po jawnym potwierdzeniu użytkownika** w aktywnej nakładce. Bez tego treść z internetu lub wygenerowanego narzędzia (prompt injection) mogłaby nakłonić agenta, żeby sam przełączył się w tryb pełnej autonomii.
+
+---
+
+## ADR-011: Distillation Pipeline i handoff między modelami
+
+**Źródło:** notatka po ankiecie, punkt 1.
+
+**Status:** Podstawa zrealizowana 10.11.2026 (`comes handoff`, trait `HandoffTarget`). Dual-pane i `comes debate` pozostają na później.
+
+**Idea:** luźna burza mózgów z tanim modelem → destylacja ustaleń do grafu i zwięzłej specyfikacji → `comes handoff --to <model> --task "..."` wysyła do mocnego modelu tylko ekstrakt (rząd 1000 tokenów zamiast dziesiątek tysięcy). Dalej: dual-pane i tryb debaty AI-to-AI (`comes debate`).
+
+**Realizacja (po `NOTE_TO_CLAUDE_02.md`):** odbiorcą nie musi być Claude. Każdy cel implementuje trait `HandoffTarget` z `comes-core`: `name()`, `format_payload()` i `dispatch()`, który zwraca `CoreError`, a nie `anyhow`. Wbudowany `ConfiguredTarget` składa się z profilu formatowania (`code`, `ui`, `plain`) i miejsca dostarczenia (`clipboard`, `file`, `stdout`), konfigurowanych w `[handoff.<nazwa>]`. Destylacja jest deterministyczna: zadanie plus fakty wycięte z grafu, bez wywołania modelu. Każde przekazanie trafia do `outbound.log`.
+
+**Wpływ na MVP:** ten mechanizm sprawdza się już w „teście bojowym” Etapu 1, który polega na zapisaniu faktu w grafie i odczytaniu go przez inny model bez historii czatu. Handoff to ten sam przepływ z poleceniem CLI na wierzchu. Model w poleceniu wskazuje się aliasem z configu, nie nazwą wersji na sztywno (ADR-007).
+
+---
+
+## ADR-012: Rozmowa jako główne wejście, ksywki modeli i sesje wielomodelowe
+
+**Źródło:** `NOTE_TO_CLAUDE_04.md` (Gemini + Adrian), potwierdzona przez Adriana na czacie 12.11.2026.
+
+**Decyzja:** `comes` bez argumentów otwiera rozmowę. Podkomendy zostają dla skryptów i diagnostyki. Rozmową zarządza `comes_core::Session`, która nie zna interfejsu: zdarzenia oddaje przez trait `SessionSink`, więc tryb liniowy, przyszłe okno TUI i testy używają tego samego kodu.
+
+**Zmiana zasady z Etapu 1:** model dostaje teraz krótkie okno ostatnich wypowiedzi z otwartej sesji (`session.history_messages`, domyślnie 12). Trwałą pamięcią pozostaje graf; okno znika razem z sesją. Polecenia jednorazowe (`comes ask`, `comes do`) nadal nie wysyłają historii.
+
+**Realizacja, krok 1 (12.11.2026):**
+- `comes-llm`: `ChatRequest.history` i `ChatMessage`; wszystkie trzy adaptery wysyłają historię.
+- **Polecenia okna** (`session::parse_command`): przełączanie modelu, nadawanie ksywki, podział okna, grupa, `dalej`, `@nazwa`. Są rozpoznawane parserem tekstu przed routerem, bez modelu. Nie weszły do `Intent`, bo pytania Systemu 1 są zamknięte, a te polecenia niosą parametry (nazwy modeli).
+- **Nazwy modeli z rozmowy** (`Config::resolve_model`): alias, nazwa u dostawcy, te same słowa w innej kolejności, alias w odmianie.
+- **Ksywka** (`Engine::add_model_alias`) dopisuje `[models.<ksywka>]` na końcu `config.toml` jako kopię istniejącego wpisu. Plik jest zapisywany dopiero po sprawdzeniu, że nowa treść jest poprawną konfiguracją; komentarze zostają.
+- **Układy:** `Single`, `Split` (niezależne okna albo rozmowa model–model), `Group` (wszyscy odpowiadają po kolei). Rozmowa model–model jest ograniczona: `session.ai_turns` odpowiedzi na model po jednej wiadomości użytkownika (1–10, domyślnie 2).
+- **Znaczniki nadawcy:** przy więcej niż jednym modelu wypowiedzi innych uczestników trafiają do modelu jako `<message from="...">`. Własne wypowiedzi modelu mają rolę asystenta.
+- **Szkic użytkownika:** przed każdą automatyczną turą sesja pyta `SessionSink::user_is_typing()`. Tryb liniowy zawsze odpowiada „nie”; skorzysta z tego TUI.
+- **Ekstrakcja faktów** dostaje okno rozmowy. Źródłem faktów są tylko wypowiedzi użytkownika (`target="true"`); propozycja modelu staje się faktem dopiero po potwierdzeniu.
+
+**Świadome ograniczenia:**
+- Przełączyć można tylko na model, który już jest w `config.toml`. Rozmowa nie tworzy wpisów dla nowych modeli: dodanie modelu chmurowego to decyzja o wysyłaniu danych poza maszynę i należy do użytkownika edytującego plik (ADR-001, ADR-010).
+- Rozmowa działa tylko w procesie CLI, nie przez demona. Zapis ksywki zmienia konfigurację, a gniazdo takiej metody nie ma (ADR-010). Do rozstrzygnięcia razem z TUI.
+- Fakty z rozmowy zapisują się na „zapamiętaj…”, nie automatycznie po każdej wypowiedzi. Automat kosztowałby jedno dodatkowe wywołanie modelu na wiadomość.
+- Wybór modelu należy w rozmowie do użytkownika; router decyduje tylko o intencji i o dołączeniu grafu.
+
+**Realizacja, krok 2 (12.11.2026):**
+- **Okno TUI** (`comes-cli/src/tui.rs`, `ratatui` 0.30 z `crossterm`): jeden panel dla rozmowy i grupy, dwa panele przy podziale. `ratatui` jest zależnością tylko `comes-cli`; `comes-core` nie wie o interfejsie.
+- **Pętla:** jedna przyszłość `Session::handle` plus klawiatura w `tokio::select!`. Esc porzuca przyszłość, co zrywa połączenie z modelem; sesja zapisuje wypowiedź modelu dopiero po jej otrzymaniu, więc przerwana tura nie zostawia śladu.
+- **Szkic użytkownika:** `user_is_typing()` zwraca prawdę, gdy pole wpisywania nie jest puste albo coś czeka w kolejce. Modele kończą bieżącą odpowiedź i czekają.
+- **Pierwsze uruchomienie** nie jest osobnym kreatorem z pytaniami, tylko przeglądem w oknie rozmowy: stan każdego modelu (`comes_llm::check`) i przykłady. Wybór modelu odbywa się tymi samymi zdaniami co zawsze (`zmień model na…`, `ustaw domyślny model na…`). Sprawdzenie gotowości niczego nie wysyła do modeli: dla chmury patrzy tylko na zmienną środowiskową, dla Ollamy pyta lokalnego demona o listę modeli.
+- **`ustaw domyślny model na <nazwa>`** (`Engine::set_default_model`) podmienia linię `default_model` w `config.toml`, z tą samą walidacją co ksywki.
+- Gdy wejście lub wyjście nie jest terminalem, działa tryb liniowy.
+
+**Nie zrobione:** strumieniowanie odpowiedzi, rozmowa przez demona, pokaz porównawczy („Mic Drop”), edycja szkicu w środku linii. Pokaz porównawczy z innymi narzędziami może podawać tylko liczby zmierzone na tej maszynie; liczb konkurencji nie wpisujemy na sztywno.
+
+**Zweryfikowane:** testy na atrapach modeli, testy rysowania na `TestBackend`, rozmowa na żywo z lokalnym `qwen3.8` w trybie liniowym oraz próba okna w pseudoterminalu (pierwsze uruchomienie, ksywka, podział z rozmową modeli, czekanie na szkic, Esc, wyjście z kodem 0). Okna nie oglądał jeszcze człowiek, więc wygląd (kolory, proporcje) jest niesprawdzony. Modele chmurowe w rozmowie nie były uruchamiane.
+
+---
+
+## ADR-013: Rdzeń z narzędziami zamiast zgadywania zdań
+
+**Źródło:** `NOTE_TO_CLAUDE_05.md` (Gemini + Adrian) i ustalenia z Adrianem na czacie 13.11.2026.
+
+**Powód:** w pierwszym teście okna model nie umiał odpowiedzieć na „jakie mam modele do dyspozycji” ani na „can you set api key for gemini?”. Nie miał narzędzi ani wiedzy o sobie, a polecenia były zgadywane po prefiksach zdań (`parse_command`, reguły Systemu 1), co działało tylko dla przewidzianych sformułowań.
+
+**Decyzje:**
+- **Model w rozmowie jest samym COMES.** Wiadomość systemowa zawiera tożsamość, opcjonalny `identity.md`, stan modeli, instrukcje wpiętych modułów; na końcu dochodzi to, co moduły dobrały do bieżącej wypowiedzi.
+- **Pętla narzędzi** w `Session::speak`, najwyżej `MAX_TOOL_ROUNDS = 8` rund; w ostatniej model nie dostaje narzędzi. Błąd narzędzia wraca do modelu jako wynik.
+- **`parse_command` i router wypadają z rozmowy.** Zostają jawne `/komendy`. `comes-system1` jest zamrożony: używa go tylko `comes do`.
+- **Moduły:** trait `Module` (nazwa, instrukcja obsługi, narzędzia, stan, wywołanie). Pamięć jest pierwszym modułem (`MemoryModule`). Narzędzia rdzenia (modele, okna) obsługuje sama sesja, bo zmieniają jej stan.
+- **Klucze API** (zmiana ADR-001 i ADR-008, decyzja Adriana): plik `.env` w katalogu danych, `0600`. Klucz wpisuje się wyłącznie w zamaskowanym polu interfejsu (`SessionSink::secret`); model dostaje tylko informację o wyniku. Zmienna środowiskowa ma pierwszeństwo.
+- **Potwierdzenia** (`SessionSink::confirm`): dodanie modelu chmurowego i `memory_forget`. Interfejs, który nie umie zapytać, odmawia. To zastępuje zasadę z ADR-012, że rozmowa nie dodaje nowych modeli.
+- **Zmiana modelu zachowuje rozmowę** (`/model`, `models_switch`); **nowa rozmowa** to `/new` i `window_new`.
+- **Katalog danych:** nowe instalacje używają `~/.comes`. Istniejący wcześniejszy katalog pozostaje w użyciu; danych nie przenosimy automatycznie.
+- **Zamrożone:** `comes-sandbox`, `comes-ipc`, `comes-system1`. Nie są rozwijane, dopóki rozmowa, pamięć i okno nie działają dobrze.
+
+**Nie zrobione z notatki 05:** odpięcie `comes-sandbox` od `comes-core` w `Cargo.toml`, FTS5 w grafie, tryb `[memory]` w konfiguracji, strumieniowanie, przewijanie myszą, cicha ekstrakcja faktów w tle, dostawca `openai`, instalacja binarki w `$PATH`.
+
+**Zweryfikowane:** testy na atrapach (pętla narzędzi, klucz, potwierdzenia, moduł pamięci, okno na `TestBackend`). Na żywo na lokalnym `qwen3.8`: oba zdania z notatki (pierwsze z wywołaniem `models_list`, drugie z poprawną odpowiedzią w pierwszej osobie i prośbą o nazwę modelu), a w oknie: paleta komend, zgoda na model chmurowy, zamaskowane pole z fikcyjnym kluczem (`.env` ma `0600`, klucza nie ma na ekranie, w `config.toml` ani w `outbound.log`). **Nie zweryfikowane:** narzędzia na prawdziwym API Anthropic i Gemini.
+
+---
+
+## Porządek
+
+- Projekt przeniesiony do `~/claude/comes/` (dokumenty wcześniej wskazywały `~/.gemini/antigravity/scratch/comes/`).
+- `NOTE_FOR_CLAUDE_POST_ANKIETA.md` (Gemini + Adrian) wcielona jako ADR-009 do ADR-011 oraz nazewnictwo klucza w ADR-005.
+- Pusty plik `M` w katalogu głównym – do usunięcia, jeśli niepotrzebny.
+
+## Źródła (stan na listopad 2026)
+- Archiwizacja Kùzu: [The Register](https://www.theregister.com/2025/10/14/kuzudb_abandoned/), [OneUptime](https://oneuptime.com/blog/post/2026-08-12-kuzu-archived-pin-0-11-3-fork-or-migrate/view)
+- SurrealDB 3.3 beta: [surrealdb.com/releases/3.3](https://surrealdb.com/releases/3.3.md)
+- Lokalne runtime'y zgodne z Jev: [Ollaya (RuntimeWire)](https://runtimewire.com/article/ollaya-local-decision-model-runtime), [Towards AI](https://pub.towardsai.net/can-you-run-jev-locally-we-checked-520-jev-clients-only-193-switch-to-ollaya-with-one-setting-1d7e48e22e05), [dokumentacja Jev](https://docs.aimlapi.com/api-references/decision-models/typesafe/jev)
