@@ -47,19 +47,21 @@ pub trait GraphStore {
         if terms.is_empty() {
             return Ok(Vec::new());
         }
-        let mut hits = Vec::new();
-        for node in self.nodes(None)? {
-            let words = tokenize(&node.name);
-            let score = terms
-                .iter()
-                .flat_map(|t| words.iter().map(move |w| match_score(t, w)))
-                .fold(0.0_f32, f32::max);
-            if score > 0.0 {
-                hits.push((node.id, score));
-            }
-        }
-        Ok(hits)
+        Ok(score_names(self.nodes(None)?.iter(), &terms))
     }
+}
+
+/// Ocenia węzły po nazwie: najlepsze dopasowanie słowa zapytania do słowa nazwy.
+pub fn score_names<'a>(nodes: impl Iterator<Item = &'a Node>, terms: &[String]) -> Vec<(NodeId, f32)> {
+    let mut hits = Vec::new();
+    for node in nodes {
+        let words = tokenize(&node.name);
+        let score = terms.iter().flat_map(|t| words.iter().map(move |w| match_score(t, w))).fold(0.0_f32, f32::max);
+        if score > 0.0 {
+            hits.push((node.id, score));
+        }
+    }
+    hits
 }
 
 /// Dzieli tekst na słowa pisane małymi literami, pomija słowa krótsze niż 3 znaki.

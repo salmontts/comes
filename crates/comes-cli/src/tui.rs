@@ -10,7 +10,10 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use async_trait::async_trait;
 use comes_core::{Engine, Event, Layout as Talk, Session, SessionSink};
-use ratatui::crossterm::event::{self, DisableBracketedPaste, EnableBracketedPaste, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use ratatui::crossterm::event::{
+    self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, KeyCode, KeyEvent, KeyEventKind,
+    KeyModifiers, MouseEventKind,
+};
 use ratatui::crossterm::execute;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -23,11 +26,13 @@ use crate::chat;
 
 const AUTHOR_COLORS: [Color; 5] = [Color::Cyan, Color::Magenta, Color::Yellow, Color::Green, Color::Blue];
 const SCROLL_STEP: usize = 5;
+/// O ile linii przewija jeden ruch kółka lub gładzika.
+const WHEEL_STEP: usize = 2;
 /// Ile podpowiedzi mieści paleta komend.
 const PALETTE_ROWS: usize = 8;
 
 /// Komendy pokazywane w palecie po wpisaniu `/`. Druga wartość mówi, czy argumentem jest model.
-const COMMANDS: [(&str, bool, &str); 19] = [
+const COMMANDS: [(&str, bool, &str); 20] = [
     ("/model", true, "zmienia rozmówcę, rozmowa trwa dalej"),
     ("/models", false, "modele i ich stan"),
     ("/new", true, "nowa, pusta rozmowa"),
@@ -41,6 +46,7 @@ const COMMANDS: [(&str, bool, &str); 19] = [
     ("/single", false, "powrót do jednego rozmówcy"),
     ("/memory", false, "szukanie w pamięci"),
     ("/modules", false, "wpięte moduły"),
+    ("/resume", false, "przywraca ostatnią zapisaną rozmowę"),
     ("/handoff", false, "przekazanie zadania: /handoff <cel> <zadanie>"),
     ("/copy", false, "kopiuje ostatnią odpowiedź do schowka"),
     ("/clear", false, "czyści ekran (rozmowa zostaje)"),
@@ -89,6 +95,8 @@ struct App {
     /// Linie wysłane w trakcie odpowiedzi modelu; czekają na swoją kolej.
     pending: VecDeque<String>,
     speaking: Option<(String, Instant)>,
+    /// Odpowiedź, która właśnie napływa: autor i dotychczasowy tekst.
+    streaming: Option<(String, String)>,
     /// O ile linii widok jest przewinięty w górę od końca.
     scroll: usize,
     prompt: Option<Prompt>,
@@ -104,14 +112,31 @@ impl App {
         match event {
             Event::Notice(text) => self.items.push(Item::Notice(text)),
             Event::Speaking { author } => self.speaking = Some((author, Instant::now())),
-            Event::ToolUse { author, tool, args } => self.items.push(Item::Tool(format!("{author}: {tool}({args})"))),
+            Event::Delta { author, text } => match &mut self.streaming {
+                Some((current, so_far)) if *current == author => so_far.push_str(&text),
+                _ => self.streaming = Some((author, text)),
+            },
+            Event::Replayed { author, text, by_user: true } => {
+                let _ = author;
+                self.items.push(Item::User(text));
+            }
+            Event::Replayed { author, text, by_user: false } => {
+                self.items.push(Item::Reply { author, text: text.trim().to_string(), meta: "z zapisanej rozmowy".into() });
+            }
+            Event::ToolUse { author, tool, args } => {
+                // Tekst sprzed wywołania narzędzia nie jest jeszcze odpowiedzią.
+                self.streaming = None;
+                self.items.push(Item::Tool(format!("{author}: {tool}({args})")));
+            }
             Event::Reply { author, text, model, cloud, input_tokens, output_tokens, elapsed } => {
                 self.speaking = None;
+                self.streaming = None;
                 let meta = chat::reply_meta(&model, cloud, input_tokens, output_tokens, elapsed);
                 self.items.push(Item::Reply { author, text: text.trim().to_string(), meta });
             }
             Event::Error { author, message } => {
                 self.speaking = None;
+                self.streaming = None;
                 self.items.push(Item::Error(match author {
                     Some(author) => format!("[{author}] {message}"),
                     None => message,
@@ -269,6 +294,14 @@ impl App {
     fn on_event(&mut self, event: event::Event, busy: bool) -> Action {
         match event {
             event::Event::Key(key) => self.key(key, busy),
+            event::Event::Mouse(mouse) => {
+                match mouse.kind {
+                    MouseEventKind::ScrollUp => self.scroll += WHEEL_STEP,
+                    MouseEventKind::ScrollDown => self.scroll = self.scroll.saturating_sub(WHEEL_STEP),
+                    _ => {}
+                }
+                Action::None
+            }
             event::Event::Paste(text) => {
                 // Wklejony tekst trafia do szkicu (albo do pola sekretu) jako jedna linia.
                 let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -391,6 +424,16 @@ fn pane_lines(app: &App, hidden: Option<&str>, width: usize) -> Vec<Line<'static
             }
         }
         lines.push(Line::raw(""));
+    }
+    if let Some((author, text)) = app.streaming.as_ref().filter(|(author, _)| hidden != Some(author.as_str())) {
+        let tag = format!("[{author}] ");
+        let style = Style::new().fg(author_color(author)).add_modifier(Modifier::BOLD);
+        for (i, line) in wrap(&format!("{tag}{}", text.trim_start()), width).into_iter().enumerate() {
+            match line.strip_prefix(&tag) {
+                Some(rest) if i == 0 => lines.push(Line::from(vec![Span::styled(tag.clone(), style), Span::raw(rest.to_string())])),
+                _ => lines.push(Line::raw(line)),
+            }
+        }
     }
     if let Some((author, since)) = &app.speaking {
         if hidden != Some(author.as_str()) {
@@ -576,6 +619,7 @@ async fn event_loop(terminal: &mut ratatui::DefaultTerminal, engine: &mut Engine
                             Action::Cancel => {
                                 let mut app = app.borrow_mut();
                                 app.speaking = None;
+                                app.streaming = None;
                                 app.pending.clear();
                                 app.apply(Event::Notice("Przerwano.".into()));
                                 break;
@@ -597,9 +641,10 @@ async fn event_loop(terminal: &mut ratatui::DefaultTerminal, engine: &mut Engine
 
 pub fn run(mut engine: Engine, runtime: &tokio::runtime::Runtime, first_run: bool) -> Result<()> {
     let mut terminal = ratatui::init();
-    let _ = execute!(std::io::stdout(), EnableBracketedPaste);
+    // Przechwycenie myszy daje przewijanie gładzikiem. Zaznaczanie tekstu działa wtedy z klawiszem Option (albo Shift).
+    let _ = execute!(std::io::stdout(), EnableBracketedPaste, EnableMouseCapture);
     let result = runtime.block_on(event_loop(&mut terminal, &mut engine, first_run));
-    let _ = execute!(std::io::stdout(), DisableBracketedPaste);
+    let _ = execute!(std::io::stdout(), DisableBracketedPaste, DisableMouseCapture);
     ratatui::restore();
     result
 }
@@ -695,6 +740,14 @@ mod tests {
         assert!(right.contains("PRAWY") && !right.contains("LEWY"), "{screen}");
         assert!(left.contains("Rust czy Zig?") && right.contains("Rust czy Zig?"), "pytanie widać w obu");
         assert!(left.contains("local odpowiada") && !right.contains("odpowiada"), "{screen}");
+
+        // Napływająca odpowiedź jest widoczna od razu, w panelu swojego modelu, i znika po całej odpowiedzi.
+        app.apply(Event::Delta { author: "local".into(), text: "NAPŁY".into() });
+        app.apply(Event::Delta { author: "local".into(), text: "WA".into() });
+        let streaming = super::tests::screen(&app, &talk, &Status::default(), 80, 16);
+        assert!(streaming.contains("[local] NAPŁYWA"), "{streaming}");
+        app.apply(reply("local", "KONIEC"));
+        assert!(app.streaming.is_none() && app.speaking.is_none());
     }
 
     #[test]
@@ -789,5 +842,13 @@ mod tests {
         assert!(app.prompt.is_some(), "inne klawisze nie odpowiadają na pytanie");
         app.key(press(KeyCode::Esc), true);
         assert!(!answer.try_recv().unwrap());
+
+        use ratatui::crossterm::event::{MouseEvent, MouseEventKind};
+        let wheel = |kind| event::Event::Mouse(MouseEvent { kind, column: 0, row: 0, modifiers: KeyModifiers::NONE });
+        app.on_event(wheel(MouseEventKind::ScrollUp), false);
+        assert_eq!(app.scroll, WHEEL_STEP);
+        app.on_event(wheel(MouseEventKind::ScrollDown), false);
+        app.on_event(wheel(MouseEventKind::ScrollDown), false);
+        assert_eq!(app.scroll, 0);
     }
 }

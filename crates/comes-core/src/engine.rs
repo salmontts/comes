@@ -190,12 +190,6 @@ impl Engine {
         Ok(engine)
     }
 
-    /// Piaskownica z konfiguracji. Błąd, jeśli nie jest ustawiona albo nie ma `utmctl`.
-    pub fn sandbox(&self) -> Result<comes_sandbox::UtmSandbox> {
-        let home = self.home.as_deref().ok_or_else(|| CoreError::Config("piaskownica wymaga katalogu danych".into()))?;
-        Ok(comes_sandbox::UtmSandbox::new(&self.config.sandbox, &home.join("sandbox.session"))?)
-    }
-
     /// Podmienia sposób tworzenia adapterów modeli (testy, własne adaptery).
     pub fn set_provider_factory(&mut self, factory: ProviderFactory) {
         self.providers = Some(factory);
@@ -518,14 +512,15 @@ impl Engine {
     }
 
     /// Wysyła gotowe zapytanie do modelu o podanym aliasie i zapisuje je w `outbound.log`.
+    /// Fragmenty odpowiedzi trafiają do `text` na bieżąco, jeśli adapter to umie.
     /// Zwraca odpowiedź oraz to, czy zapytanie wyszło poza maszynę.
-    pub async fn complete(&self, alias: &str, request: &ChatRequest) -> Result<(ChatResponse, bool)> {
+    pub async fn complete(&self, alias: &str, request: &ChatRequest, text: comes_llm::TextSink) -> Result<(ChatResponse, bool)> {
         let (alias, model, provider) = self.provider(Some(alias))?;
         let mut sent: Vec<&str> = request.history.iter().map(|m| m.content.as_str()).collect();
         sent.push(&request.user);
         sent.extend(request.followup.iter().flat_map(|m| m.tool_results.iter().map(|r| r.content.as_str())));
         self.log_model_call(alias, model, &sent.join("\n"), request.system.as_deref().unwrap_or_default())?;
-        let response = provider.complete(request).await?;
+        let response = provider.complete_stream(request, text).await?;
         Ok((response, model.provider.is_cloud()))
     }
 

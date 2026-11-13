@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use comes_llm::{ChatMessage, ChatRequest, ModelConfig, ProviderKind, Readiness, Role, ToolCall, ToolDefinition, ToolResult};
 use comes_system1::sanitize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::engine::tag_message;
@@ -21,6 +22,12 @@ use crate::Engine;
 /// Ile razy model może wywołać narzędzia w jednej turze, zanim musi odpowiedzieć tekstem.
 pub const MAX_TOOL_ROUNDS: usize = 8;
 const ANSWER_MAX_TOKENS: u32 = 16_000;
+/// Ile znaków wyniku narzędzia zostaje w rozmowie na następne wypowiedzi.
+const TOOL_LOG_CHARS: usize = 600;
+/// Plik z ostatnią rozmową w katalogu danych.
+const SESSION_FILE: &str = "session.json";
+/// Dokumentacja COMES wkompilowana w program, żeby model mógł ją przeczytać.
+const MANUAL: &str = include_str!("../../../README.md");
 
 pub const HELP: &str = "\
 Pisz zwykłymi zdaniami w dowolnym języku. Model sam używa narzędzi (modele, okna, pamięć).
@@ -38,10 +45,11 @@ Komendy:
   @<nazwa> <treść>             wiadomość tylko do jednego modelu
   /memory <słowa>              szukanie w pamięci
   /handoff <cel> <zadanie>     przekazuje zadanie z kontekstem z pamięci do innego narzędzia
-  /modules                     wpięte moduły";
+  /modules                     wpięte moduły
+  /resume                      przywraca ostatnią zapisaną rozmowę";
 
 /// Układ rozmowy. Wartościami są aliasy modeli z konfiguracji.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Layout {
     Single(String),
     /// `linked`: modele widzą nawzajem swoje odpowiedzi i rozmawiają ze sobą.
@@ -74,6 +82,10 @@ pub enum Event {
     Notice(String),
     /// Model zaczyna odpowiadać; odpowiedź przyjdzie jako `Reply`.
     Speaking { author: String },
+    /// Kolejny fragment odpowiedzi, która jeszcze trwa. Cała odpowiedź przyjdzie jako `Reply`.
+    Delta { author: String, text: String },
+    /// Wypowiedź z przywróconej rozmowy.
+    Replayed { author: String, text: String, by_user: bool },
     /// Model wywołał narzędzie.
     ToolUse { author: String, tool: String, args: String },
     Reply {
@@ -117,13 +129,23 @@ impl<F: FnMut(Event)> SessionSink for F {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct Utterance {
     author: String,
     text: String,
     by_user: bool,
     /// W podzielonym oknie bez połączenia wypowiedź widzi tylko jeden model.
     only_for: Option<String>,
+    /// Zapis tego, co narzędzia zwróciły w tej turze. Modele widzą go w kolejnych wypowiedziach,
+    /// także po zmianie rozmówcy; użytkownikowi nie jest pokazywany.
+    #[serde(default)]
+    tool_log: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Saved {
+    layout: Layout,
+    transcript: Vec<Utterance>,
 }
 
 /// Stan jednej rozmowy. Żyje tak długo, jak okno; trwałe jest tylko to, co trafi do pamięci.
@@ -182,7 +204,49 @@ impl Session {
 
     /// Ostatnia odpowiedź modelu w tej rozmowie.
     pub fn last_reply(&self) -> Option<&str> {
-        self.transcript.iter().rev().find(|u| !u.by_user).map(|u| u.text.as_str())
+        self.transcript.iter().rev().find(|u| !u.by_user && !u.tool_log).map(|u| u.text.as_str())
+    }
+
+    fn file(engine: &Engine) -> Option<std::path::PathBuf> {
+        engine.home().map(|home| home.join(SESSION_FILE))
+    }
+
+    /// Czy w katalogu danych jest zapisana wcześniejsza rozmowa.
+    pub fn has_saved(engine: &Engine) -> bool {
+        Self::file(engine).is_some_and(|path| path.exists())
+    }
+
+    /// Zapisuje rozmowę na dysk po każdej turze. Błąd zapisu nie przerywa rozmowy.
+    fn save(&self, engine: &Engine) {
+        let Some(path) = Self::file(engine).filter(|_| !self.transcript.is_empty()) else { return };
+        let saved = Saved { layout: self.layout.clone(), transcript: self.transcript.clone() };
+        let Ok(body) = serde_json::to_vec(&saved) else { return };
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            // Rozmowa jest prywatna tak samo jak pamięć.
+            options.mode(0o600);
+        }
+        if let Ok(mut file) = options.open(path) {
+            let _ = std::io::Write::write_all(&mut file, &body);
+        }
+    }
+
+    fn resume(&mut self, engine: &Engine, sink: &mut dyn SessionSink) -> ToolOutcome {
+        let path = Self::file(engine).filter(|p| p.exists()).ok_or("Nie ma zapisanej rozmowy.")?;
+        let body = std::fs::read(&path).map_err(|e| e.to_string())?;
+        let saved: Saved = serde_json::from_slice(&body).map_err(|e| format!("zapisana rozmowa jest uszkodzona: {e}"))?;
+        // Model z zapisanej rozmowy mógł zniknąć z konfiguracji.
+        let known = saved.layout.members().iter().all(|m| engine.config().models.contains_key(*m));
+        self.layout = if known { saved.layout } else { Layout::Single(engine.config().default_model.clone()) };
+        self.transcript = saved.transcript;
+        self.models_block = None;
+        for utterance in self.transcript.iter().filter(|u| !u.tool_log) {
+            sink.event(Event::Replayed { author: utterance.author.clone(), text: utterance.text.clone(), by_user: utterance.by_user });
+        }
+        Ok(format!("Przywrócono rozmowę ({} wypowiedzi). Rozmówca: {}.", self.transcript.iter().filter(|u| !u.tool_log).count(), self.layout.describe()))
     }
 
     /// Obsługuje jedną linię od użytkownika. Błędy modeli nie przerywają sesji: przychodzą jako zdarzenia.
@@ -192,12 +256,14 @@ impl Session {
             return;
         }
         if let Some(command) = line.strip_prefix('/') {
-            return self.command(engine, command, sink).await;
+            self.command(engine, command, sink).await;
+        } else {
+            match self.addressed(engine, &line) {
+                Ok((target, text)) => self.converse(engine, Some(text), target, sink).await,
+                Err(message) => sink.event(Event::Error { author: None, message }),
+            }
         }
-        match self.addressed(engine, &line) {
-            Ok((target, text)) => self.converse(engine, Some(text), target, sink).await,
-            Err(message) => sink.event(Event::Error { author: None, message }),
-        }
+        self.save(engine);
     }
 
     /// `@nazwa treść` kieruje wypowiedź do jednego z modeli w bieżącym układzie.
@@ -250,6 +316,7 @@ impl Session {
                 let args = json!({"query": rest});
                 self.module_call(engine, sink, "memory_search", &args).await.unwrap_or_else(|| Err("Moduł pamięci nie jest wpięty.".into()))
             }
+            ("resume" | "wznow", _) => self.resume(engine, sink),
             ("modules" | "moduly", _) => Ok(format!("Wpięte moduły: {}.", self.modules(engine).join(", "))),
             ("handoff", [target, task @ ..]) if !task.is_empty() => self.handoff(engine, target, &task.join(" ")).await,
             ("handoff", _) => need(&format!("cel ({}) i zadanie", engine.handoff_names().join(", "))),
@@ -468,7 +535,13 @@ impl Session {
                        "alias": {"type": "string", "description": "Alias dla nowego modelu (domyślnie nazwa dostawcy)"}}),
                 &["target"],
             ),
-            tool("window_new", "Zaczyna nową, pustą rozmowę, opcjonalnie z innym modelem.", json!({"model": model}), &[]),
+            tool(
+                "window_new",
+                "Kasuje bieżącą rozmowę i zaczyna pustą. Tylko gdy użytkownik wprost prosi o nową albo czystą rozmowę. \
+                 Do zwykłej zmiany modelu służy models_switch, które rozmowę zachowuje.",
+                json!({"model": model}),
+                &[],
+            ),
             tool(
                 "window_split",
                 "Otwiera obok drugie okno z innym modelem. linked=true: modele rozmawiają ze sobą.",
@@ -483,6 +556,13 @@ impl Session {
             ),
             tool("window_single", "Wraca do jednego rozmówcy w jednym oknie.", json!({}), &[]),
             tool("modules_list", "Pokazuje wpięte moduły i ich stan.", json!({}), &[]),
+            tool(
+                "comes_manual",
+                "Zwraca Twoją własną dokumentację: co umiesz, komendy, konfiguracja, pliki, ograniczenia. \
+                 Użyj, gdy użytkownik pyta, jak działasz albo jak coś w Tobie ustawić, a nie wiesz tego z rozmowy.",
+                json!({}),
+                &[],
+            ),
         ]
     }
 
@@ -516,6 +596,7 @@ impl Session {
             }
             "window_single" => Ok(self.single(engine)),
             "modules_list" => Ok(format!("Wpięte moduły: {}.", self.modules(engine).join(", "))),
+            "comes_manual" => Ok(MANUAL.to_string()),
             other => match self.module_call(engine, sink, other, args).await {
                 Some(outcome) => outcome,
                 None => Err(format!("Nie ma narzędzia \"{other}\".")),
@@ -527,7 +608,7 @@ impl Session {
 
     fn push_user(&mut self, engine: &Engine, text: String, only_for: Option<String>) {
         let author = engine.config().user.name.clone();
-        self.transcript.push(Utterance { author, text, by_user: true, only_for });
+        self.transcript.push(Utterance { author, text, by_user: true, only_for, tool_log: false });
     }
 
     /// Rozdaje wypowiedź modelom zgodnie z układem. `text == None` to kolejna runda rozmowy modeli.
@@ -630,6 +711,7 @@ impl Session {
         sink.event(Event::Speaking { author: alias.to_string() });
         let start = Instant::now();
         let mut followup: Vec<ChatMessage> = Vec::new();
+        let mut tool_log: Vec<String> = Vec::new();
         let (mut input_tokens, mut output_tokens) = (None::<u64>, None::<u64>);
         let add = |total: &mut Option<u64>, part: Option<u64>| {
             if let Some(part) = part {
@@ -647,7 +729,22 @@ impl Session {
                 tools: if round < MAX_TOOL_ROUNDS { tools.clone() } else { Vec::new() },
                 max_tokens: ANSWER_MAX_TOKENS,
             };
-            let (response, cloud) = match engine.complete(alias, &request).await {
+            let (pieces, mut incoming) = tokio::sync::mpsc::unbounded_channel::<String>();
+            let outcome = {
+                let call = engine.complete(alias, &request, pieces);
+                tokio::pin!(call);
+                loop {
+                    tokio::select! {
+                        biased;
+                        Some(text) = incoming.recv() => sink.event(Event::Delta { author: alias.to_string(), text }),
+                        done = &mut call => break done,
+                    }
+                }
+            };
+            while let Ok(text) = incoming.try_recv() {
+                sink.event(Event::Delta { author: alias.to_string(), text });
+            }
+            let (response, cloud) = match outcome {
                 Ok(done) => done,
                 Err(e) => {
                     sink.event(Event::Error { author: Some(alias.to_string()), message: e.to_string() });
@@ -659,12 +756,17 @@ impl Session {
 
             if response.tool_calls.is_empty() {
                 let text = if response.text.trim().is_empty() { "(model nie dodał komentarza)".to_string() } else { response.text };
-                self.transcript.push(Utterance {
-                    author: alias.to_string(),
-                    text: text.clone(),
-                    by_user: false,
-                    only_for: private.then(|| alias.to_string()),
-                });
+                let only_for = private.then(|| alias.to_string());
+                if !tool_log.is_empty() {
+                    self.transcript.push(Utterance {
+                        author: alias.to_string(),
+                        text: tool_log.join("\n"),
+                        by_user: false,
+                        only_for: only_for.clone(),
+                        tool_log: true,
+                    });
+                }
+                self.transcript.push(Utterance { author: alias.to_string(), text: text.clone(), by_user: false, only_for, tool_log: false });
                 sink.event(Event::Reply { author: alias.to_string(), text, model: response.model, cloud, input_tokens, output_tokens, elapsed: start.elapsed() });
                 return true;
             }
@@ -677,6 +779,11 @@ impl Session {
                 let outcome = self.run_tool(engine, sink, call).await;
                 let is_error = outcome.is_err();
                 let content = outcome.unwrap_or_else(|e| format!("Błąd: {e}"));
+                // Wynik dokumentacji jest długi i zawsze do odtworzenia, więc nie trafia do zapisu.
+                if call.name != "comes_manual" {
+                    let short: String = content.chars().take(TOOL_LOG_CHARS).collect();
+                    tool_log.push(format!("{}({}) -> {short}", call.name, call.arguments));
+                }
                 results.push(ToolResult { id: call.id.clone(), name: call.name.clone(), content, is_error });
             }
             followup.push(ChatMessage::tool_results(results));
@@ -690,10 +797,10 @@ impl Session {
         let visible: Vec<&Utterance> =
             self.transcript.iter().filter(|u| u.only_for.as_deref().is_none_or(|only| only == alias)).collect();
         let visible = &visible[visible.len().saturating_sub(engine.config().session.history_messages)..];
-        let is_own = |u: &Utterance| !u.by_user && u.author == alias;
+        let is_own = |u: &Utterance| !u.by_user && !u.tool_log && u.author == alias;
 
         let mut others: Vec<&str> = self.layout.members().into_iter().filter(|m| *m != alias).collect();
-        for utterance in visible.iter().filter(|u| !u.by_user && !is_own(u)) {
+        for utterance in visible.iter().filter(|u| !u.by_user && !u.tool_log && !is_own(u)) {
             if !others.contains(&utterance.author.as_str()) {
                 others.push(&utterance.author);
             }
@@ -703,6 +810,9 @@ impl Session {
         let mut turns: Vec<ChatMessage> = Vec::new();
         for utterance in visible {
             let (role, content) = match (is_own(utterance), tagged) {
+                _ if utterance.tool_log => {
+                    (Role::User, format!("[Narzędzia użyte przez {} w poprzedniej turze i ich wyniki:\n{}]", utterance.author, utterance.text))
+                }
                 (true, _) => (Role::Assistant, utterance.text.clone()),
                 (false, true) => (Role::User, tag_message(&utterance.author, &utterance.text, false)),
                 (false, false) => (Role::User, utterance.text.clone()),
@@ -896,6 +1006,77 @@ mod tests {
         assert_eq!(replies(&f.say("coś").await).len(), 1);
         let followup = f.last_request().followup;
         assert!(followup[1].tool_results[0].is_error && followup[3].tool_results[0].content.contains("brak argumentu"));
+    }
+
+    #[tokio::test]
+    async fn conversation_survives_restart_and_tool_results_reach_the_next_model() {
+        let mut f = fixture();
+        f.plan(call("models_list", json!({})));
+        f.plan(ChatResponse { text: "Masz dwa modele.".into(), ..Default::default() });
+        f.say("jakie mam modele?").await;
+        f.say("/model claude").await;
+        f.say("co ustaliliśmy?").await;
+        let seen = f.last_request().user;
+        assert!(seen.contains("models_list({}) -> - claude: claude-opus-5-5"), "nowy model widzi wyniki narzędzi:\n{seen}");
+        assert!(seen.contains("Masz dwa modele."));
+        assert!(!f.last_request().system.unwrap().contains("inne modele: local, local"), "dziennik narzędzi nie jest uczestnikiem");
+
+        // Nowy proces: pusta rozmowa, a /resume przywraca poprzednią razem z układem.
+        let mut engine = Engine::open(f.dir.path()).unwrap();
+        assert!(Session::has_saved(&engine));
+        let shared = f.script.clone();
+        engine.set_provider_factory(Box::new(move |alias, _| Ok(Box::new(Fake { alias: alias.into(), script: shared.clone() }))));
+        let mut session = Session::new(&engine);
+        let mut ui = Ui::default();
+        session.handle(&mut engine, "/resume", &mut ui).await;
+        let replayed: Vec<&str> =
+            ui.events.iter().filter_map(|e| if let Event::Replayed { text, .. } = e { Some(text.as_str()) } else { None }).collect();
+        assert_eq!(replayed, ["jakie mam modele?", "Masz dwa modele.", "co ustaliliśmy?", "claude#1"]);
+        assert_eq!(session.layout(), &Layout::Single("claude".into()));
+        session.handle(&mut engine, "i co dalej?", &mut ui).await;
+        assert!(f.last_request().history.iter().any(|m| m.content.contains("jakie mam modele?")));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(f.dir.path().join("session.json")).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+    }
+
+    #[tokio::test]
+    async fn streamed_pieces_arrive_before_the_reply_and_manual_is_available() {
+        struct Streaming;
+        #[async_trait]
+        impl LlmProvider for Streaming {
+            async fn complete(&self, _: &ChatRequest) -> comes_llm::Result<ChatResponse> {
+                unreachable!("sesja zawsze woła wersję strumieniową")
+            }
+            async fn complete_stream(&self, request: &ChatRequest, text: comes_llm::TextSink) -> comes_llm::Result<ChatResponse> {
+                if request.followup.is_empty() && request.user.contains("dokumentac") {
+                    return Ok(call("comes_manual", json!({})));
+                }
+                for piece in ["Cze", "ść"] {
+                    let _ = text.send(piece.to_string());
+                }
+                let manual = request.followup.last().map(|m| m.tool_results[0].content.clone()).unwrap_or_default();
+                Ok(ChatResponse { text: format!("Cześć{}", if manual.contains("# COMES") { " z dokumentacją" } else { "" }), ..Default::default() })
+            }
+        }
+        let mut f = fixture();
+        f.engine.set_provider_factory(Box::new(|_, _| Ok(Box::new(Streaming))));
+        let events = f.say("hej").await;
+        let kinds: Vec<String> = events
+            .iter()
+            .map(|e| match e {
+                Event::Delta { text, .. } => format!("delta:{text}"),
+                Event::Reply { text, .. } => format!("reply:{text}"),
+                Event::Speaking { .. } => "speaking".into(),
+                other => format!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(kinds, ["speaking", "delta:Cze", "delta:ść", "reply:Cześć"]);
+        assert_eq!(replies(&f.say("pokaż swoją dokumentację").await), ["Cześć z dokumentacją"]);
     }
 
     #[tokio::test]

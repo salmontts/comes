@@ -17,7 +17,6 @@ pub use comes_llm::{
     ChatMessage, ChatRequest, ChatResponse, LlmError, LlmProvider, ModelConfig, ProviderKind, Readiness, ToolCall, ToolDefinition,
     ToolResult,
 };
-pub use comes_sandbox::{ExecOutput, GuestOs, Sandbox, SandboxConfig, SandboxError, UtmSandbox, VmInfo, VmState};
 pub use comes_system1::{Decision, Latency, LayerReport, Outcome};
 pub use config::{default_home, Autonomy, Config, ContextConfig, RouterConfig, SessionConfig, System1Config, DEFAULT_CONFIG};
 pub use engine::{tag_message, Answer, Context, Engine, Fact, Handoff, ProviderFactory, Said};
@@ -41,8 +40,6 @@ pub enum CoreError {
     Extraction(String),
     #[error("przekazanie: {0}")]
     Handoff(String),
-    #[error(transparent)]
-    Sandbox(#[from] SandboxError),
     #[error("router: {0}")]
     Router(String),
 }

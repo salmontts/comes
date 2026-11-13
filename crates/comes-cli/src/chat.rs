@@ -29,6 +29,11 @@ impl SessionSink for Printer {
             Event::Error { author: Some(author), message } => println!("! [{author}] {message}"),
             Event::Error { author: None, message } => println!("! {message}"),
             Event::Paused => println!("· Rozmowa modeli wstrzymana."),
+            // Tryb liniowy wypisuje odpowiedź w całości, więc fragmenty pomija.
+            Event::Delta { .. } => {}
+            Event::Replayed { author, text, by_user } => {
+                println!("{} {}", if by_user { "›".to_string() } else { format!("[{author}]") }, text.trim());
+            }
         }
     }
 
@@ -75,6 +80,9 @@ pub async fn banner(engine: &Engine, session: &mut Session, first_run: bool) -> 
     lines.push(format!("Moduły: {}", session.modules(engine).join(", ")));
     if let Some(home) = engine.home() {
         lines.push(format!("Katalog danych: {}", home.display()));
+    }
+    if Session::has_saved(engine) {
+        lines.push("Poprzednia rozmowa jest zapisana: /resume ją przywraca.".into());
     }
     lines.push(String::new());
     lines.push("Pisz zwykłymi zdaniami, w dowolnym języku. O modele, klucze i pamięć możesz po prostu poprosić.".into());

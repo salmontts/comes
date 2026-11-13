@@ -1,7 +1,9 @@
 use async_trait::async_trait;
 use serde_json::{json, Value};
 
-use crate::{http_client, post_json, ChatRequest, ChatResponse, LlmError, LlmProvider, RawTurn, Result, Role, ToolCall};
+use crate::{
+    http_client, post_json, post_stream, ChatRequest, ChatResponse, LlmError, LlmProvider, RawTurn, Result, Role, SseLines, TextSink, ToolCall,
+};
 
 pub(crate) const DEFAULT_URL: &str = "https://generativelanguage.googleapis.com";
 const PROVIDER: &str = "Gemini";
@@ -116,6 +118,57 @@ impl LlmProvider for Gemini {
         let json = post_json(PROVIDER, http, &self.body(request)).await?;
         self.parse(&json)
     }
+
+    async fn complete_stream(&self, request: &ChatRequest, text: TextSink) -> Result<ChatResponse> {
+        let mut sent_any = false;
+        match self.stream(request, &text, &mut sent_any).await {
+            // Gdy strumień przyszedł w nieznanym kształcie i nic jeszcze nie pokazaliśmy, pytamy zwykłą drogą.
+            Err(LlmError::Malformed { .. }) if !sent_any => self.complete(request).await,
+            outcome => outcome,
+        }
+    }
+}
+
+impl Gemini {
+    async fn stream(&self, request: &ChatRequest, text: &TextSink, sent_any: &mut bool) -> Result<ChatResponse> {
+        let url = format!(
+            "{}/v1beta/models/{}:streamGenerateContent?alt=sse",
+            self.base_url.trim_end_matches('/'),
+            self.model
+        );
+        let http = http_client().post(url).header("x-goog-api-key", &self.api_key);
+        let mut response = post_stream(PROVIDER, http, &self.body(request)).await?;
+
+        // Każde zdarzenie to pełna odpowiedź z kolejnymi częściami; składamy je w jedną.
+        let mut parts: Vec<Value> = Vec::new();
+        let mut last = json!({});
+        let mut lines = SseLines::default();
+        while let Some(chunk) = response.chunk().await.map_err(|source| LlmError::Http { provider: PROVIDER, source })? {
+            for data in lines.push(&chunk) {
+                let Ok(event) = serde_json::from_str::<Value>(&data) else { continue };
+                for part in event.pointer("/candidates/0/content/parts").and_then(Value::as_array).into_iter().flatten() {
+                    let plain = |p: &Value| p.as_object().is_some_and(|o| o.len() == 1 && o.contains_key("text"));
+                    if let Some(piece) = part["text"].as_str().filter(|_| part["thought"] != true) {
+                        *sent_any = true;
+                        let _ = text.send(piece.to_string());
+                    }
+                    match parts.last_mut() {
+                        // Sąsiednie fragmenty zwykłego tekstu łączymy; części z podpisami zostają nietknięte.
+                        Some(previous) if plain(previous) && plain(part) => {
+                            let joined = format!("{}{}", previous["text"].as_str().unwrap_or_default(), part["text"].as_str().unwrap_or_default());
+                            previous["text"] = json!(joined);
+                        }
+                        _ => parts.push(part.clone()),
+                    }
+                }
+                last = event;
+            }
+        }
+        if last.pointer("/candidates/0").is_some() {
+            last["candidates"][0]["content"] = json!({"role": "model", "parts": parts});
+        }
+        self.parse(&last)
+    }
 }
 
 #[cfg(test)]
@@ -127,7 +180,28 @@ mod tests {
         Gemini { api_key: "test-key".into(), model: "test-model".into(), base_url }
     }
 
-    fn request() -> ChatRequest {
+#[tokio::test]
+    async fn streaming_joins_text_and_keeps_signed_parts() {
+        let (url, server) = serve_once(
+            200,
+            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Ru\"}]}}]}\n\n\
+             data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"st\"}]}}]}\n\n\
+             data: {\"candidates\":[{\"content\":{\"parts\":[{\"functionCall\":{\"name\":\"models_list\",\"args\":{}},\"thoughtSignature\":\"sig\"}]},\"finishReason\":\"STOP\"}],\
+                    \"usageMetadata\":{\"promptTokenCount\":9,\"candidatesTokenCount\":2},\"modelVersion\":\"served\"}\n\n",
+        );
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let answer = provider(url).complete_stream(&request(), tx).await.unwrap();
+        assert_eq!(server.join().unwrap().path, "/v1beta/models/test-model:streamGenerateContent?alt=sse");
+        assert_eq!((rx.try_recv().unwrap(), rx.try_recv().unwrap()), ("Ru".to_string(), "st".to_string()));
+        assert_eq!((answer.text.as_str(), answer.model.as_str(), answer.input_tokens), ("Rust", "served", Some(9)));
+        assert_eq!(answer.tool_calls[0].name, "models_list");
+        assert_eq!(
+            answer.raw.unwrap().content,
+            json!([{"text": "Rust"}, {"functionCall": {"name": "models_list", "args": {}}, "thoughtSignature": "sig"}])
+        );
+    }
+
+        fn request() -> ChatRequest {
         ChatRequest { system: Some("Kontekst".into()), history: Vec::new(), user: "Pytanie".into(), max_tokens: 500, ..Default::default() }
     }
 

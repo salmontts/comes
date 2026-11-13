@@ -160,4 +160,6 @@ Model przejmujący tę rozmowę powinien zweryfikować poniższe kwestie technic
 
 **Zwrot po pierwszym teście okna (13.11.2026, `NOTE_TO_CLAUDE_05.md`, ADR-013):** model w rozmowie nie miał narzędzi ani wiedzy o sobie. Przebudowane: tożsamość COMES w wiadomości systemowej, pętla narzędzi we wszystkich trzech adapterach, narzędzia rdzenia (modele, okna, klucz API w zamaskowanym polu, `.env`), pamięć jako moduł z instrukcją obsługi, `/komendy` z paletą zamiast zgadywania zdań. Piaskownica, gniazdo i System 1 są zamrożone. Oba zdania, na których test poległ, działają na żywo na lokalnym `qwen3.8`.
 
-**Następny krok:** uwagi Adriana po teście okna. Potem, w tej kolejności: strumieniowanie odpowiedzi, FTS5 w grafie, odpięcie `comes-sandbox` od rdzenia.
+**Po teście Adriana (13.11.2026):** tożsamość, dodawanie modelu i pole klucza działają u niego na żywo, także z Gemini. Dołożone: FTS5, strumieniowanie (Ollama, Gemini), zapis i przywracanie rozmowy, zapis wyników narzędzi między modelami, przewijanie gładzikiem, dostęp modelu do README, odpięcie piaskownicy od rdzenia. Folder jest lokalnym repozytorium git; notatki są w `docs/notes/`. Repozytorium na GitHubie nie powstało, bo na maszynie nie ma `gh` ani logowania do GitHuba.
+
+**Następny krok:** Adrian loguje się do GitHuba i wypycha repozytorium; potem jego uwagi po kolejnym teście.

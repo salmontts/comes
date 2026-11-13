@@ -32,7 +32,15 @@ CREATE TABLE IF NOT EXISTS edges (
     PRIMARY KEY (src, relation, dst)
 );
 CREATE INDEX IF NOT EXISTS edges_dst ON edges(dst);
+CREATE VIRTUAL TABLE IF NOT EXISTS node_fts USING fts5(
+    name, kind, props, relations,
+    tokenize = 'unicode61 remove_diacritics 2'
+);
 ";
+
+/// Ocena węzła znalezionego przez indeks pełnotekstowy poza nazwą (właściwość, rodzaj, relacja).
+const FTS_SCORE: f32 = 0.5;
+const FTS_LIMIT: usize = 50;
 
 /// Rodzaj nadawany węzłom, o których nic jeszcze nie wiadomo.
 const GENERIC_KIND: &str = "Entity";
@@ -43,6 +51,8 @@ pub struct SqliteGraph {
     conn: Connection,
     graph: StableDiGraph<Node, (String, f32)>,
     index: HashMap<NodeId, NodeIndex>,
+    /// Indeks pełnotekstowy jest odbudowywany przy pierwszym szukaniu po zmianie grafu.
+    fts_stale: std::cell::Cell<bool>,
 }
 
 impl SqliteGraph {
@@ -64,6 +74,7 @@ impl SqliteGraph {
             conn,
             graph: StableDiGraph::new(),
             index: HashMap::new(),
+            fts_stale: std::cell::Cell::new(true),
         };
         this.load()?;
         Ok(this)
@@ -105,6 +116,50 @@ impl SqliteGraph {
         Ok(())
     }
 
+    /// Przepisuje indeks pełnotekstowy z grafu w pamięci. Graf jest mały, więc to milisekundy.
+    fn rebuild_fts(&self) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute("DELETE FROM node_fts", [])?;
+        {
+            let mut insert = tx.prepare("INSERT INTO node_fts (rowid, name, kind, props, relations) VALUES (?1, ?2, ?3, ?4, ?5)")?;
+            for ix in self.graph.node_indices() {
+                let node = &self.graph[ix];
+                let props: Vec<String> = node.props.iter().map(|(k, v)| format!("{k} {v}")).collect();
+                let mut relations: Vec<String> = self
+                    .graph
+                    .edges_directed(ix, Direction::Outgoing)
+                    .chain(self.graph.edges_directed(ix, Direction::Incoming))
+                    .map(|e| e.weight().0.replace('_', " "))
+                    .collect();
+                relations.sort();
+                relations.dedup();
+                insert.execute(params![node.id, node.name, node.kind, props.join(" "), relations.join(" ")])?;
+            }
+        }
+        tx.commit()?;
+        self.fts_stale.set(false);
+        Ok(())
+    }
+
+    /// Węzły, w których którekolwiek słowo zapytania występuje w nazwie, rodzaju, właściwościach lub relacjach.
+    fn fts_hits(&self, terms: &[String]) -> Result<Vec<NodeId>> {
+        if self.fts_stale.get() {
+            self.rebuild_fts()?;
+        }
+        let mut parts: Vec<String> = Vec::new();
+        for term in terms {
+            parts.push(format!("\"{term}\"*"));
+            // Odmiana: dłuższe słowa szukamy też bez końcówki („projektu” → „projek…”).
+            let chars = term.chars().count();
+            if chars >= 5 {
+                parts.push(format!("\"{}\"*", term.chars().take(chars - 2).collect::<String>()));
+            }
+        }
+        let mut stmt = self.conn.prepare("SELECT rowid FROM node_fts WHERE node_fts MATCH ?1 ORDER BY rank LIMIT ?2")?;
+        let rows = stmt.query_map(params![parts.join(" OR "), FTS_LIMIT as i64], |r| r.get::<_, NodeId>(0))?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
     fn ix(&self, id: NodeId) -> Result<NodeIndex> {
         self.index.get(&id).copied().ok_or(GraphError::NodeNotFound(id))
     }
@@ -129,6 +184,7 @@ fn non_empty<'a>(what: &str, value: &'a str) -> Result<&'a str> {
 
 impl GraphStore for SqliteGraph {
     fn upsert_node(&mut self, space: Space, kind: &str, name: &str) -> Result<NodeId> {
+        self.fts_stale.set(true);
         let name = non_empty("nazwa węzła", name)?;
         let kind = if kind.trim().is_empty() { GENERIC_KIND } else { kind.trim() };
 
@@ -159,6 +215,7 @@ impl GraphStore for SqliteGraph {
     }
 
     fn set_prop(&mut self, id: NodeId, key: &str, value: &str) -> Result<()> {
+        self.fts_stale.set(true);
         let ix = self.ix(id)?;
         let key = non_empty("klucz właściwości", key)?;
         self.conn.execute(
@@ -171,6 +228,7 @@ impl GraphStore for SqliteGraph {
     }
 
     fn upsert_edge(&mut self, from: NodeId, relation: &str, to: NodeId, weight: f32) -> Result<()> {
+        self.fts_stale.set(true);
         let (a, b) = (self.ix(from)?, self.ix(to)?);
         let relation = non_empty("relacja", relation)?;
         if !weight.is_finite() {
@@ -236,6 +294,7 @@ impl GraphStore for SqliteGraph {
     }
 
     fn remove_node(&mut self, id: NodeId) -> Result<bool> {
+        self.fts_stale.set(true);
         let Some(ix) = self.index.remove(&id) else {
             return Ok(false);
         };
@@ -244,7 +303,24 @@ impl GraphStore for SqliteGraph {
         Ok(true)
     }
 
+    /// Nazwy są oceniane dokładnie (z tolerancją odmiany); indeks pełnotekstowy dokłada węzły,
+    /// w których słowo występuje we właściwościach, rodzaju albo relacjach.
+    fn search(&self, query: &str) -> Result<Vec<(NodeId, f32)>> {
+        let terms = crate::store::tokenize(query);
+        if terms.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut hits = crate::store::score_names(self.graph.node_weights(), &terms);
+        for id in self.fts_hits(&terms)? {
+            if !hits.iter().any(|(known, _)| *known == id) {
+                hits.push((id, FTS_SCORE));
+            }
+        }
+        Ok(hits)
+    }
+
     fn clear_space(&mut self, space: Space) -> Result<()> {
+        self.fts_stale.set(true);
         self.conn.execute("DELETE FROM nodes WHERE space = ?1", params![space.as_str()])?;
         let doomed: Vec<(NodeId, NodeIndex)> = self
             .graph
@@ -354,5 +430,38 @@ mod tests {
         let g = SqliteGraph::open(&path).unwrap();
         assert_eq!(g.nodes(None).unwrap().len(), 1);
         assert!(g.edges().unwrap().is_empty());
+    }
+
+    #[test]
+    fn full_text_search_reaches_props_kinds_relations_and_follows_changes() {
+        let mut g = SqliteGraph::in_memory().unwrap();
+        let adrian = g.upsert_node(Space::User, "User", "Adrian").unwrap();
+        let wat = g.upsert_node(Space::Project, "University", "WAT").unwrap();
+        let krakow = g.upsert_node(Space::Project, "City", "Kraków").unwrap();
+        g.set_prop(wat, "miasto", "Warszawa").unwrap();
+        g.upsert_edge(adrian, "studies_at", wat, 1.0).unwrap();
+        let ids = |g: &SqliteGraph, query: &str| {
+            let mut hits = g.search(query).unwrap();
+            hits.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+            hits
+        };
+
+        // Nazwa: ocena dokładna, jak wcześniej.
+        assert_eq!(ids(&g, "wat"), [(wat, 1.0)]);
+        // Właściwość, rodzaj i relacja: znajdowane przez indeks, z niższą oceną.
+        assert_eq!(ids(&g, "warszawa"), [(wat, FTS_SCORE)]);
+        assert_eq!(ids(&g, "university"), [(wat, FTS_SCORE)]);
+        assert_eq!(ids(&g, "studies"), [(adrian, FTS_SCORE), (wat, FTS_SCORE)]);
+        // Brak polskich znaków i odmiana.
+        assert_eq!(ids(&g, "krakow"), [(krakow, 0.6)]);
+        assert_eq!(ids(&g, "w Warszawie"), [(wat, FTS_SCORE)]);
+        assert!(ids(&g, "kubernetes").is_empty());
+        assert!(ids(&g, "a \" OR * ( )").is_empty(), "znaki specjalne nie psują zapytania");
+
+        // Indeks nadąża za zmianami grafu.
+        g.remove_node(wat).unwrap();
+        assert!(ids(&g, "warszawa").is_empty() && ids(&g, "studies").is_empty());
+        let rust = g.upsert_node(Space::Project, "Tech", "Rust").unwrap();
+        assert_eq!(ids(&g, "tech"), [(rust, FTS_SCORE)]);
     }
 }

@@ -236,9 +236,18 @@ Metryki mierzone od Etapu 1 (RSS w spoczynku, czas startu, latencja decyzji Syst
 - **Katalog danych:** nowe instalacje używają `~/.comes`. Istniejący wcześniejszy katalog pozostaje w użyciu; danych nie przenosimy automatycznie.
 - **Zamrożone:** `comes-sandbox`, `comes-ipc`, `comes-system1`. Nie są rozwijane, dopóki rozmowa, pamięć i okno nie działają dobrze.
 
-**Nie zrobione z notatki 05:** odpięcie `comes-sandbox` od `comes-core` w `Cargo.toml`, FTS5 w grafie, tryb `[memory]` w konfiguracji, strumieniowanie, przewijanie myszą, cicha ekstrakcja faktów w tle, dostawca `openai`, instalacja binarki w `$PATH`.
+**Uzupełnienie (13.11.2026, po teście Adriana):**
+- `comes-sandbox` odpięty od `comes-core`. Sekcję `[sandbox]` rdzeń przechowuje bez interpretacji; czyta ją `comes-ipc`.
+- **FTS5** w `comes-graph`: indeks po nazwie, rodzaju, właściwościach i relacjach, odbudowywany przy pierwszym szukaniu po zmianie grafu. Nazwy są nadal oceniane dokładnie; trafienie tylko przez indeks dostaje ocenę 0,5.
+- **Strumieniowanie:** `LlmProvider::complete_stream` z domyślną implementacją bez strumienia. Prawdziwe strumieniowanie mają Ollama i Gemini; Anthropic nie.
+- **Zapis rozmowy:** `session.json` (`0600`) po każdej turze; `/resume` przywraca. Wyniki narzędzi zostają w rozmowie jako skrócony zapis, widoczny dla modeli także po zmianie rozmówcy.
+- **`comes_manual`:** README jest wkompilowane w program i dostępne modelowi jako narzędzie.
+- Przewijanie gładzikiem (przechwycenie myszy).
+- Porządki: notatki i dokumenty wizji przeniesione do `docs/`, README bez wyników testów i pomiarów.
 
-**Zweryfikowane:** testy na atrapach (pętla narzędzi, klucz, potwierdzenia, moduł pamięci, okno na `TestBackend`). Na żywo na lokalnym `qwen3.8`: oba zdania z notatki (pierwsze z wywołaniem `models_list`, drugie z poprawną odpowiedzią w pierwszej osobie i prośbą o nazwę modelu), a w oknie: paleta komend, zgoda na model chmurowy, zamaskowane pole z fikcyjnym kluczem (`.env` ma `0600`, klucza nie ma na ekranie, w `config.toml` ani w `outbound.log`). **Nie zweryfikowane:** narzędzia na prawdziwym API Anthropic i Gemini.
+**Nadal nie zrobione z notatki 05:** tryb `[memory]` w konfiguracji, cicha ekstrakcja faktów w tle, dostawca `openai`, strumieniowanie Anthropic, instalacja binarki w `$PATH`.
+
+**Nie zweryfikowane:** narzędzia i strumieniowanie na prawdziwym API Anthropic; strumieniowanie na prawdziwym API Gemini (jest test na atrapie i powrót do zwykłego zapytania, gdy strumień ma nieznany kształt).
 
 ---
 

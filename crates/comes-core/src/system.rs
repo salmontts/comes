@@ -57,7 +57,7 @@ pub fn sync(graph: &mut dyn GraphStore, config: &Config, home: &Path) -> Result<
         graph.upsert_edge(system1, "has_setting", node, 1.0)?;
     }
 
-    let sandbox_status = match &config.sandbox.vm {
+    let sandbox_status = match config.sandbox.get("vm").and_then(|vm| vm.as_str()) {
         Some(vm) => format!("maszyna UTM \"{vm}\", tryb jednorazowy"),
         None => "nieskonfigurowany (brak sandbox.vm)".to_string(),
     };

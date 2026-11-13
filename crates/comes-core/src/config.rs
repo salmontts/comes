@@ -2,7 +2,6 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use comes_llm::ModelConfig;
-use comes_sandbox::SandboxConfig;
 use serde::{Deserialize, Serialize};
 
 use crate::handoff::HandoffConfig;
@@ -120,7 +119,8 @@ pub struct Config {
     #[serde(default)]
     pub system1: System1Config,
     #[serde(default)]
-    pub sandbox: SandboxConfig,
+    /// Sekcja `[sandbox]`. Rdzeń jej nie interpretuje; należy do zamrożonego `comes-sandbox`.
+    pub sandbox: toml::Table,
     #[serde(default)]
     pub toolforge: ToolForgeConfig,
 }
@@ -241,9 +241,6 @@ impl Config {
         if config.session.ai_turns == 0 || config.session.ai_turns > 10 {
             return Err(CoreError::Config("[session]: ai_turns musi być w zakresie od 1 do 10".into()));
         }
-        if config.sandbox.boot_timeout_s == 0 || config.sandbox.exec_timeout_s == 0 {
-            return Err(CoreError::Config("[sandbox]: limity czasu muszą być większe od zera".into()));
-        }
         Ok(config)
     }
 
@@ -342,10 +339,8 @@ mod tests {
         assert_eq!(targets, ["claude", "lovable", "plik"]);
         assert_eq!(config.router.deep.as_deref(), Some("local"));
         assert_eq!(config.system1, System1Config::default());
-        assert_eq!(config.sandbox, SandboxConfig::default());
-        let with_vm = DEFAULT_CONFIG.replace("# vm = \"<nazwa albo UUID maszyny z UTM>\"", "vm = \"Ubuntu\"\nos = \"windows\"");
-        let sandbox = Config::parse(&with_vm).unwrap().sandbox;
-        assert_eq!((sandbox.vm.as_deref(), sandbox.os), (Some("Ubuntu"), comes_sandbox::GuestOs::Windows));
+        assert_eq!(config.sandbox.get("boot_timeout_s").and_then(|v| v.as_integer()), Some(120));
+        assert!(config.sandbox.get("vm").is_none());
     }
 
     #[test]

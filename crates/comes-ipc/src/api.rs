@@ -4,9 +4,9 @@
 //! uprawnienia zmienia tylko użytkownik (ADR-010).
 
 use async_trait::async_trait;
+use comes_sandbox::{Sandbox, SandboxConfig, SandboxError, UtmSandbox};
 use comes_core::{
-    Answer, Context, CoreError, Engine, Fact, GraphStore, HandoffTarget, Intent, Route, Sandbox, SinkKind, Space,
-    UtmSandbox,
+    Answer, Context, CoreError, Engine, Fact, GraphStore, HandoffTarget, Intent, Route, SinkKind, Space,
 };
 use serde_json::{json, Value};
 
@@ -33,6 +33,21 @@ pub const METHODS: &[&str] = &[
 ];
 
 type Rpc<T> = Result<T, RpcError>;
+
+fn sandbox_error(e: SandboxError) -> RpcError {
+    RpcError { code: crate::CORE_ERROR, message: e.to_string() }
+}
+
+/// Sekcja `[sandbox]` z konfiguracji rdzenia, który sam jej nie interpretuje.
+fn sandbox_config(engine: &Engine) -> Rpc<SandboxConfig> {
+    let section = serde_json::to_value(&engine.config().sandbox).map_err(|e| RpcError::invalid_params(e.to_string()))?;
+    serde_json::from_value(section).map_err(|e| RpcError { code: crate::CORE_ERROR, message: format!("[sandbox] w config.toml: {e}") })
+}
+
+fn sandbox(engine: &Engine) -> Rpc<UtmSandbox> {
+    let home = engine.home().ok_or_else(|| RpcError { code: crate::CORE_ERROR, message: "piaskownica wymaga katalogu danych".into() })?;
+    UtmSandbox::new(&sandbox_config(engine)?, &home.join("sandbox.session")).map_err(sandbox_error)
+}
 
 fn text<'a>(params: &'a Value, key: &str) -> Rpc<&'a str> {
     match params.get(key) {
@@ -283,7 +298,7 @@ pub async fn dispatch(engine: &mut Engine, method: &str, params: &Value) -> Rpc<
             Ok(json!({ "models": models }))
         }
         "sandbox.status" => {
-            let config = &engine.config().sandbox;
+            let config = &sandbox_config(engine)?;
             // Lista maszyn pomaga wybrać sandbox.vm, więc pokazujemy ją także bez konfiguracji.
             let (machines, problem) = match UtmSandbox::list(config).await {
                 Ok(list) => (list, None),
@@ -294,19 +309,19 @@ pub async fn dispatch(engine: &mut Engine, method: &str, params: &Value) -> Rpc<
                 .map(|m| json!({ "name": m.name, "uuid": m.uuid, "state": m.state.as_str() }))
                 .collect();
             let state = match (&config.vm, &problem) {
-                (Some(_), None) => Some(engine.sandbox()?.state().await.map_err(CoreError::from)?.as_str()),
+                (Some(_), None) => Some(sandbox(engine)?.state().await.map_err(sandbox_error)?.as_str()),
                 _ => None,
             };
             Ok(json!({ "vm": config.vm, "state": state, "machines": machines, "problem": problem }))
         }
         "sandbox.start" | "sandbox.stop" => {
-            let sandbox = engine.sandbox()?;
+            let sandbox = sandbox(engine)?;
             if method == "sandbox.start" {
-                sandbox.start().await.map_err(CoreError::from)?;
+                sandbox.start().await.map_err(sandbox_error)?;
             } else {
-                sandbox.stop().await.map_err(CoreError::from)?;
+                sandbox.stop().await.map_err(sandbox_error)?;
             }
-            Ok(json!({ "vm": sandbox.name(), "state": sandbox.state().await.map_err(CoreError::from)?.as_str() }))
+            Ok(json!({ "vm": sandbox.name(), "state": sandbox.state().await.map_err(sandbox_error)?.as_str() }))
         }
         "sandbox.exec" => {
             let command: Vec<String> = match params.get("command") {
@@ -323,7 +338,7 @@ pub async fn dispatch(engine: &mut Engine, method: &str, params: &Value) -> Rpc<
                 Some(_) => return Err(RpcError::invalid_params("parametr \"env\" musi być obiektem z tekstami")),
             };
             let stdin = opt_text(params, "stdin")?;
-            let out = engine.sandbox()?.exec(&command, &env, stdin.map(str::as_bytes)).await.map_err(CoreError::from)?;
+            let out = sandbox(engine)?.exec(&command, &env, stdin.map(str::as_bytes)).await.map_err(sandbox_error)?;
             Ok(json!({ "status": out.status, "stdout": out.stdout, "stderr": out.stderr }))
         }
         other => Err(RpcError::new(METHOD_NOT_FOUND, format!("nieznana metoda \"{other}\""))),

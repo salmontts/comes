@@ -348,7 +348,6 @@ dependencies = [
  "async-trait",
  "comes-graph",
  "comes-llm",
- "comes-sandbox",
  "comes-system1",
  "serde",
  "serde_json",
@@ -376,6 +375,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "comes-core",
+ "comes-sandbox",
  "serde_json",
  "tempfile",
  "thiserror 2.0.21",

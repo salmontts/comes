@@ -1,7 +1,7 @@
 use async_trait::async_trait;
 use serde_json::{json, Value};
 
-use crate::{http_client, post_json, ChatRequest, ChatResponse, LlmError, LlmProvider, Result, Role, ToolCall};
+use crate::{http_client, post_json, post_stream, ChatRequest, ChatResponse, LlmError, LlmProvider, Result, Role, SseLines, TextSink, ToolCall};
 
 const PROVIDER: &str = "Ollama";
 
@@ -148,6 +148,91 @@ impl LlmProvider for OpenAiCompatible {
         let json = post_json(PROVIDER, http, &self.body(request)).await?;
         self.parse(&json)
     }
+
+    async fn complete_stream(&self, request: &ChatRequest, text: TextSink) -> Result<ChatResponse> {
+        let url = format!("{}/chat/completions", self.base_url.trim_end_matches('/'));
+        let mut http = http_client().post(url);
+        if let Some(key) = &self.api_key {
+            http = http.bearer_auth(key);
+        }
+        let mut body = self.body(request);
+        body["stream"] = json!(true);
+        body["stream_options"] = json!({"include_usage": true});
+        let mut response = post_stream(PROVIDER, http, &body).await?;
+
+        let mut stream = StreamState::default();
+        let mut lines = SseLines::default();
+        while let Some(chunk) = response.chunk().await.map_err(|source| LlmError::Http { provider: PROVIDER, source })? {
+            for data in lines.push(&chunk) {
+                if let Some(delta) = stream.accept(&data) {
+                    let _ = text.send(delta);
+                }
+            }
+        }
+        // Złożona całość przechodzi przez ten sam parser, co odpowiedź bez strumieniowania.
+        self.parse(&stream.finish())
+    }
+}
+
+/// Odpowiedź składana z fragmentów strumienia.
+#[derive(Default)]
+struct StreamState {
+    content: String,
+    calls: Vec<(String, String, String)>,
+    model: Value,
+    usage: Value,
+    seen: bool,
+}
+
+impl StreamState {
+    /// Przyjmuje jedno zdarzenie. Zwraca fragment tekstu do pokazania, jeśli jakiś przyszedł.
+    fn accept(&mut self, data: &str) -> Option<String> {
+        let chunk: Value = serde_json::from_str(data).ok()?;
+        self.seen = true;
+        if chunk["model"].is_string() {
+            self.model = chunk["model"].clone();
+        }
+        if chunk["usage"].is_object() {
+            self.usage = chunk["usage"].clone();
+        }
+        let delta = chunk.pointer("/choices/0/delta")?;
+        for call in delta["tool_calls"].as_array().into_iter().flatten() {
+            let index = call["index"].as_u64().unwrap_or(self.calls.len() as u64) as usize;
+            if self.calls.len() <= index {
+                self.calls.resize(index + 1, Default::default());
+            }
+            let slot = &mut self.calls[index];
+            slot.0.push_str(call["id"].as_str().unwrap_or_default());
+            slot.1.push_str(call.pointer("/function/name").and_then(Value::as_str).unwrap_or_default());
+            slot.2.push_str(call.pointer("/function/arguments").and_then(Value::as_str).unwrap_or_default());
+        }
+        let piece = delta["content"].as_str().filter(|p| !p.is_empty())?;
+        self.content.push_str(piece);
+        // Rozumowania w <think>…</think> nie pokazujemy.
+        let thinking = self.content.trim_start().starts_with("<think>") && !self.content.contains("</think>");
+        (!thinking).then(|| piece.to_string())
+    }
+
+    fn finish(self) -> Value {
+        if !self.seen {
+            return json!({});
+        }
+        let calls: Vec<Value> = self
+            .calls
+            .iter()
+            .filter(|(_, name, _)| !name.is_empty())
+            .enumerate()
+            .map(|(i, (id, name, arguments))| {
+                let id = if id.is_empty() { format!("call_{i}") } else { id.clone() };
+                json!({"id": id, "function": {"name": name, "arguments": arguments}})
+            })
+            .collect();
+        let mut message = json!({"content": self.content});
+        if !calls.is_empty() {
+            message["tool_calls"] = json!(calls);
+        }
+        json!({"model": self.model, "usage": self.usage, "choices": [{"message": message}]})
+    }
 }
 
 #[cfg(test)]
@@ -159,7 +244,30 @@ mod tests {
         OpenAiCompatible { api_key: None, model: "test-model".into(), base_url }
     }
 
-    fn request() -> ChatRequest {
+#[tokio::test]
+    async fn streaming_delivers_text_as_it_arrives_and_assembles_tool_calls() {
+        let (url, _server) = serve_once(
+            200,
+            "data: {\"model\":\"m\",\"choices\":[{\"delta\":{\"content\":\"Cze\"}}]}\n\n\
+             data: {\"choices\":[{\"delta\":{\"content\":\"ść\"}}]}\n\n\
+             data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"a\",\"function\":{\"name\":\"models_switch\",\"arguments\":\"{\\\"model\\\":\"}}]}}]}\n\n\
+             data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"claude\\\"}\"}}]}}]}\n\n\
+             data: {\"choices\":[],\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":3}}\n\n\
+             data: [DONE]\n\n",
+        );
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let answer = provider(format!("{url}/v1")).complete_stream(&request(), tx).await.unwrap();
+        let mut pieces = Vec::new();
+        while let Ok(piece) = rx.try_recv() {
+            pieces.push(piece);
+        }
+        assert_eq!(pieces, ["Cze", "ść"]);
+        assert_eq!(answer.text, "Cześć");
+        assert_eq!(answer.tool_calls, [ToolCall { id: "a".into(), name: "models_switch".into(), arguments: json!({"model": "claude"}) }]);
+        assert_eq!((answer.input_tokens, answer.output_tokens), (Some(7), Some(3)));
+    }
+
+        fn request() -> ChatRequest {
         ChatRequest { system: Some("Kontekst".into()), history: Vec::new(), user: "Pytanie".into(), max_tokens: 500, ..Default::default() }
     }
 

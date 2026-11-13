@@ -161,9 +161,61 @@ pub struct ChatResponse {
     pub raw: Option<RawTurn>,
 }
 
+/// Kanał, którym adapter oddaje kolejne fragmenty odpowiedzi, zanim będzie gotowa cała.
+pub type TextSink = tokio::sync::mpsc::UnboundedSender<String>;
+
 #[async_trait]
 pub trait LlmProvider: Send + Sync {
     async fn complete(&self, request: &ChatRequest) -> Result<ChatResponse>;
+
+    /// Jak [`complete`](Self::complete), ale fragmenty tekstu trafiają do `text` na bieżąco.
+    /// Wynik jest taki sam. Adapter bez strumieniowania po prostu nie wysyła fragmentów.
+    async fn complete_stream(&self, request: &ChatRequest, _text: TextSink) -> Result<ChatResponse> {
+        self.complete(request).await
+    }
+}
+
+/// Składa zdarzenia SSE z kawałków odpowiedzi HTTP. Zwraca treść kolejnych linii `data:`.
+#[derive(Default)]
+pub(crate) struct SseLines {
+    buffer: Vec<u8>,
+}
+
+impl SseLines {
+    pub(crate) fn push(&mut self, chunk: &[u8]) -> Vec<String> {
+        self.buffer.extend_from_slice(chunk);
+        let mut events = Vec::new();
+        while let Some(end) = self.buffer.iter().position(|b| *b == b'\n') {
+            let line: Vec<u8> = self.buffer.drain(..=end).collect();
+            let line = String::from_utf8_lossy(&line);
+            if let Some(data) = line.trim_end().strip_prefix("data:") {
+                events.push(data.trim_start().to_string());
+            }
+        }
+        events
+    }
+}
+
+/// Wysyła zapytanie strumieniowe i zwraca odpowiedź do czytania kawałkami albo błąd z komunikatem serwera.
+pub(crate) async fn post_stream(
+    provider: &'static str,
+    request: reqwest::RequestBuilder,
+    body: &serde_json::Value,
+) -> Result<reqwest::Response> {
+    let response = request.json(body).send().await.map_err(|source| LlmError::Http { provider, source })?;
+    let status = response.status();
+    if status.is_success() {
+        return Ok(response);
+    }
+    let text = response.text().await.map_err(|source| LlmError::Http { provider, source })?;
+    let json: Option<serde_json::Value> = serde_json::from_str(&text).ok();
+    let message = json
+        .as_ref()
+        .and_then(|j| j.pointer("/error/message").or_else(|| j.get("error")))
+        .and_then(|m| m.as_str())
+        .map(str::to_string)
+        .unwrap_or_else(|| text.chars().take(300).collect());
+    Err(LlmError::Api { provider, status: status.as_u16(), message })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
