@@ -251,6 +251,42 @@ Metryki mierzone od Etapu 1 (RSS w spoczynku, czas startu, latencja decyzji Syst
 
 ---
 
+## ADR-014: Pamięć z małym modelem, historia rozmów, wtyczki z `plugin.toml`
+
+**Źródło:** zlecenie Adriana z 16.11.2026 po testach na żywo (pięć obszarów: pamięć, wtyczki, pliki i eksport, `/retry`, okno).
+
+**Powód:** szukanie po słowach nie znajdowało odpowiedzi na pytania typu „co ustaliliśmy wczoraj”; `session.json` był nadpisywany przez pierwszą wiadomość nowej rozmowy; bez wywołania `memory_save` z rozmowy nie zostawało nic; graf nie znał czasu.
+
+**Pamięć:**
+- Węzły i krawędzie mają `created_at` i `updated_at`. Stare bazy są migrowane przez `ALTER TABLE`; stare wiersze mają czas zero, czyli nieznany. Nowy albo potwierdzony fakt odświeża oba swoje końce.
+- **Historia rozmów** to tabela `sessions` w `graph.db`, obsługiwana przez `SessionLog` z własnym połączeniem. Każda rozmowa ma własny wiersz, tworzony przy pierwszej wypowiedzi; zapis dotyczy tylko tego wiersza. `/resume` przywraca ostatnią inną rozmowę, `/resume list` i `/resume <numer>` wybierają. Stary `session.json` jest importowany raz i zostaje jako `session.json.imported`.
+- **Skaut:** przed odpowiedzią model pamięci (`memory.model`) dostaje wypowiedź, bieżącą datę i spis treści pamięci (fakty z datami, rozmowy ze streszczeniami) i zwraca JSON z nazwami węzłów i numerami rozmów. Wskazane węzły są punktami startowymi aktywacji, a wskazane rozmowy trafiają do kontekstu jako wyciągi. Nazwy i numery spoza spisu są pomijane. Gdy model zawiedzie, odpowie nie-JSON-em albo przekroczy `scout_timeout_s`, działa samo FTS5. Przy pustej pamięci skaut nie jest wołany. Kontekst jest liczony raz na turę, także przy wielu modelach.
+- **Konsolidacja:** po turze, w której użytkownik coś powiedział, a model odpowiedział, model pamięci zwraca fakty (najwyżej 8) i nowe streszczenie rozmowy. Źródłem faktów są wypowiedzi użytkownika; model dostaje też listę istniejących węzłów i to, co narzędzia już zapisały w tej turze.
+- **Tryb bez rozumowania:** zapytania modelu pamięci mają `ChatRequest.quick`. Adapter Ollamy wysyła wtedy `reasoning_effort = "none"` (i ponawia bez tego pola, gdy serwer odpowie 400). Bez tego lokalny model z rozumowaniem zużywał cały limit tokenów na namysł i oddawał pustą odpowiedź po kilkunastu sekundach; z tym trybem odpowiada w około sekundę.
+- Narzędzie `memory_timeline` daje modelowi rozmowy i fakty z ostatnich dni albo cały zapis jednej rozmowy. Wiadomość systemowa zawiera bieżącą datę i godzinę.
+
+**Wtyczki:**
+- Wtyczka to katalog z `plugin.toml` w `plugins/` w katalogu danych. Manifesty wbudowanych wtyczek (`memory`, `filesystem`, `spacelithium`) są wkompilowane z katalogu `plugins/` repozytorium i dopisywane do katalogu danych, jeśli ich brakuje; istniejących nie nadpisujemy. Nazwa katalogu musi być równa nazwie w manifeście.
+- **Katalog `./plugins` z bieżącego katalogu roboczego nie jest skanowany** (odstępstwo od zlecenia). Uruchomienie `comes` w cudzym katalogu nie może ładować stamtąd programów.
+- **Wtyczka zewnętrzna** to proces uruchamiany na czas wywołania: JSON na wejściu, wynik na wyjściu, limit czasu, czyste środowisko bez kluczy API. **Nie włącza się sama** (dodane ponad zlecenie): wymaga zatwierdzenia przez użytkownika, a zatwierdzenie jest związane z odciskiem zawartości katalogu, więc każda zmiana kodu wymaga ponownej zgody. Lista zatwierdzeń leży poza manifestem i model nie może jej zapisać narzędziami plików. Powód: model z `fs_write` mógłby inaczej napisać program i od razu go uruchomić z uprawnieniami użytkownika.
+- Narzędzie wtyczki nie może mieć nazwy zajętej przez rdzeń albo inną włączoną wtyczkę.
+
+**Pliki (`filesystem`):** czytanie w katalogu roboczym bez pytania; poza nim za zgodą na katalog do końca rozmowy; pliki wyglądające na sekrety za zgodą za każdym razem i pomijane w szukaniu; plik `.env` COMES nigdy; każdy zapis i edycja za zgodą. Ograniczenia czytania poza katalogiem roboczym i ochrona sekretów są dodane ponad zlecenie, które wymagało zgody tylko przy zapisie.
+
+**Eksport (`spacelithium`):** notatki Markdown dla Obsidiana oraz JSON z klastrami (spójne składowe) i samodzielny podgląd HTML bez zewnętrznych zasobów.
+
+**`/retry`:** usuwa ostatnią wypowiedź użytkownika i wszystko po niej, a potem wysyła ją ponownie do tego samego adresata. Pytanie jest zapisywane w dzienniku od razu, więc przetrwa przerwanie odpowiedzi.
+
+**Okno:** pole wpisywania zawija tekst i rośnie do sześciu linii; kursor z edycją w środku tekstu; szerokość liczona w kolumnach terminala (grafemy, `unicode-width`); podstawowy Markdown w odpowiedziach.
+
+**Zweryfikowane:** 133 testy (w tym: wybór pamięci bez wspólnych słów na atrapie modelu, nienadpisywanie rozmów, migracja bazy, wtyczka zewnętrzna jako prawdziwy proces, zgody przy plikach, `/retry` po błędzie i po przerwaniu, okno na `TestBackend`). Na żywo na lokalnym `qwen3.8`: konsolidacja i streszczenie, odpowiedź o wcześniejszych ustaleniach w nowym procesie bez `/resume` z kontekstem wybranym przez model pamięci, `/retry`, wtyczka zewnętrzna po przeładowaniu i zatwierdzeniu, `fs_tree` i `fs_read`, edycja długiego szkicu klawiszami w prawdziwym oknie. Podgląd HTML obejrzany w przeglądarce (2D, 3D, zaznaczanie).
+
+**Nie zweryfikowane:** model pamięci w chmurze (Gemini, Claude); wygląd okna oceniony przez człowieka; eksporty uruchomione z rozmowy na żywo (są testy i ręczna próba podglądu).
+
+**Znane słabości:** lokalny model pamięci bez rozumowania czasem zapisuje fakty także z tury, w której użytkownik tylko pytał (prompt tego zabrania, model nie zawsze słucha), co daje zbliżone do siebie węzły. Konsolidacja wydłuża turę o czas jednego zapytania do modelu pamięci.
+
+---
+
 ## Porządek
 
 - Projekt przeniesiony do `~/claude/comes/` (dokumenty wcześniej wskazywały `~/.gemini/antigravity/scratch/comes/`).

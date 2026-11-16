@@ -11,6 +11,8 @@ pub struct OpenAiCompatible {
     pub api_key: Option<String>,
     pub model: String,
     pub base_url: String,
+    /// Wartość `reasoning_effort` dla modeli z rozumowaniem. Bez niej decyduje serwer.
+    pub effort: Option<String>,
 }
 
 impl OpenAiCompatible {
@@ -53,6 +55,12 @@ impl OpenAiCompatible {
                 .map(|t| json!({"type": "function", "function": {"name": t.name, "description": t.description, "parameters": t.parameters}}))
                 .collect();
             body["tools"] = json!(tools);
+        }
+        // Zadanie pomocnicze ma odpowiedzieć od razu: model z rozumowaniem potrafi inaczej zużyć na nie cały limit tokenów.
+        if request.quick {
+            body["reasoning_effort"] = json!("none");
+        } else if let Some(effort) = &self.effort {
+            body["reasoning_effort"] = json!(effort);
         }
         body
     }
@@ -145,7 +153,16 @@ impl LlmProvider for OpenAiCompatible {
         if let Some(key) = &self.api_key {
             http = http.bearer_auth(key);
         }
-        let json = post_json(PROVIDER, http, &self.body(request)).await?;
+        let request_to = |http: reqwest::RequestBuilder, body: Value| async move { post_json(PROVIDER, http, &body).await };
+        let mut body = self.body(request);
+        let json = match request_to(http.try_clone().expect("zapytanie bez strumienia da się powtórzyć"), body.clone()).await {
+            // Serwer, który nie zna wyłączania rozumowania, odrzuca zapytanie; wtedy pytamy bez tego pola.
+            Err(LlmError::Api { status: 400, .. }) if request.quick => {
+                body.as_object_mut().expect("treść zapytania jest obiektem").remove("reasoning_effort");
+                request_to(http, body).await?
+            }
+            other => other?,
+        };
         self.parse(&json)
     }
 
@@ -241,7 +258,7 @@ mod tests {
     use crate::testutil::serve_once;
 
     fn provider(base_url: String) -> OpenAiCompatible {
-        OpenAiCompatible { api_key: None, model: "test-model".into(), base_url }
+        OpenAiCompatible { api_key: None, model: "test-model".into(), base_url, effort: None }
     }
 
 #[tokio::test]
@@ -265,6 +282,17 @@ mod tests {
         assert_eq!(answer.text, "Cześć");
         assert_eq!(answer.tool_calls, [ToolCall { id: "a".into(), name: "models_switch".into(), arguments: json!({"model": "claude"}) }]);
         assert_eq!((answer.input_tokens, answer.output_tokens), (Some(7), Some(3)));
+    }
+
+    #[test]
+    fn quick_requests_turn_reasoning_off_and_configured_effort_is_passed() {
+        let mut p = provider("http://x".into());
+        assert!(p.body(&request()).get("reasoning_effort").is_none(), "bez ustawienia decyduje serwer");
+        let quick = ChatRequest { quick: true, ..request() };
+        assert_eq!(p.body(&quick)["reasoning_effort"], "none");
+        p.effort = Some("low".into());
+        assert_eq!(p.body(&request())["reasoning_effort"], "low");
+        assert_eq!(p.body(&quick)["reasoning_effort"], "none", "zadanie pomocnicze zawsze bez rozumowania");
     }
 
         fn request() -> ChatRequest {

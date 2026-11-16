@@ -1,8 +1,8 @@
 # COMES
 
-Lokalny orkiestrator modeli AI z własną pamięcią, pisany w Rust. Jeden program w terminalu: rozmawiasz z wybranym modelem (lokalnym albo chmurowym), a COMES pamięta fakty między rozmowami, przełącza modele i pozwala im rozmawiać ze sobą.
+Lokalny orkiestrator modeli AI z własną pamięcią, pisany w Rust. Jeden program w terminalu: rozmawiasz z wybranym modelem (lokalnym albo chmurowym), a COMES pamięta fakty i wcześniejsze rozmowy, przełącza modele, pozwala im rozmawiać ze sobą i pracuje na plikach.
 
-**Stan: wczesna wersja, w budowie.** Działa rozmowa w oknie terminala, zarządzanie modelami i kluczami z poziomu rozmowy oraz pamięć grafowa. Reszta jest opisana w sekcji „Czego jeszcze nie ma”.
+**Stan: wczesna wersja, w budowie.** Działa rozmowa w oknie terminala, zarządzanie modelami i kluczami z poziomu rozmowy, pamięć z małym modelem, historia rozmów oraz wtyczki. Reszta jest opisana w sekcji „Czego jeszcze nie ma”.
 
 ## Budowanie i uruchomienie
 
@@ -15,23 +15,27 @@ Samo `comes` otwiera okno rozmowy. `comes chat --plain` uruchamia tryb liniowy (
 
 ## Rozmowa
 
-Model, z którym rozmawiasz, jest samym COMES. W wiadomości systemowej dostaje swoją tożsamość, listę modeli ze stanem gotowości, instrukcje wpiętych modułów i narzędzia. Twoich zdań nikt nie zgaduje po słowach kluczowych: model sam decyduje, czy użyć narzędzia, i może to robić kilka razy w jednej wypowiedzi.
+Model, z którym rozmawiasz, jest samym COMES. W wiadomości systemowej dostaje swoją tożsamość, listę modeli ze stanem gotowości, bieżącą datę, instrukcje włączonych wtyczek i narzędzia. Twoich zdań nikt nie zgaduje po słowach kluczowych: model sam decyduje, czy użyć narzędzia, i może to robić kilka razy w jednej wypowiedzi.
 
 | Narzędzia modelu | Co robią |
 | :--- | :--- |
 | `models_list`, `models_switch`, `models_alias`, `models_set_default` | Stan modeli, zmiana rozmówcy (rozmowa zostaje), ksywka, model domyślny. |
 | `models_configure` | Dodaje model do konfiguracji i otwiera zamaskowane pole na klucz API. |
 | `window_new`, `window_split`, `window_group`, `window_single` | Nowa rozmowa, drugie okno, grupa modeli. |
-| `memory_search`, `memory_expand`, `memory_save`, `memory_forget` | Pamięć. |
-| `modules_list`, `comes_manual` | Wpięte moduły; ten dokument. |
+| `plugins_list`, `plugins_reload`, `plugins_toggle` | Wtyczki: lista, ponowne wczytanie, włączanie i wyłączanie. |
+| `comes_manual` | Ten dokument. |
+| narzędzia wtyczek | Pamięć, pliki, eksport grafu i to, co dodadzą wtyczki zewnętrzne (niżej). |
 
-To samo jest dostępne jako komendy. Wpisanie `/` otwiera podpowiedzi, Tab uzupełnia komendę i nazwę modelu.
+To samo jest dostępne jako komendy. Wpisanie `/` otwiera podpowiedzi, Tab uzupełnia komendę i jej argumenty.
 
 | Komenda | Skutek |
 | :--- | :--- |
 | `/models` | Modele i ich stan. |
 | `/model <nazwa>` | Zmienia rozmówcę. Rozmowa trwa dalej, nowy model widzi wcześniejsze wypowiedzi i wyniki narzędzi. |
-| `/new [model]` | Nowa, pusta rozmowa. |
+| `/new [model]` | Nowa, pusta rozmowa. Poprzednia zostaje w historii. |
+| `/resume` | Przywraca ostatnią inną rozmowę, także gdy w bieżącej coś już padło. |
+| `/resume list`, `/resume <numer>` | Lista zapisanych rozmów; wczytanie wskazanej. |
+| `/retry` | Ponawia ostatnią wiadomość po błędzie modelu albo po przerwaniu klawiszem Esc. Pytanie nie dubluje się w rozmowie. |
 | `/key <dostawca\|model> [nazwa-modelu]` | Klucz API w zamaskowanym polu. Dodaje model, jeśli go nie ma, np. `/key gemini <nazwa-modelu>`. |
 | `/alias <model> <ksywka>` | Ksywka dla modelu, zapisana w `config.toml`. |
 | `/default <model>` | Model, z którym rozmowa zaczyna się następnym razem. |
@@ -40,15 +44,22 @@ To samo jest dostępne jako komendy. Wpisanie `/` otwiera podpowiedzi, Tab uzupe
 | `/group <a> <b> ...` | Kilka modeli odpowiada po kolei w jednym oknie. |
 | `/single` | Powrót do jednego rozmówcy. |
 | `@<nazwa> <treść>` | Wiadomość tylko do jednego modelu z grupy lub okna. |
-| `/memory <słowa>` | Szukanie w pamięci. |
-| `/resume` | Przywraca ostatnią zapisaną rozmowę. |
+| `/memory` | Stan pamięci. `/memory <pytanie>` szuka; `/memory model <nazwa>`, `/memory auto on\|off`, `/memory scout on\|off` zmieniają ustawienia. |
+| `/plugins` | Lista wtyczek. `/plugins enable\|disable <nazwa>`, `/plugins reload`. |
 | `/handoff <cel> <zadanie>` | Przekazuje zadanie z kontekstem z pamięci do innego narzędzia (schowek, plik). |
-| `/modules`, `/help` | Wpięte moduły; lista komend. |
+| `/help` | Lista komend. |
 | `/copy`, `/clear`, `/start`, `/quit` | Tylko w oknie: kopiuje ostatnią odpowiedź, czyści ekran, pokazuje baner, kończy. |
 
-Klawisze w oknie: Enter wysyła, Esc przerywa odpowiedź albo czyści szkic, strzałki w górę i w dół przywołują wysłane wiadomości, gładzik i PgUp/PgDn przewijają, Ctrl+C kończy. Okno przechwytuje mysz, więc tekst zaznacza się z wciśniętym klawiszem Option (w niektórych terminalach Shift).
+### Okno
 
-Odpowiedzi modeli lokalnych (Ollama) i Gemini pojawiają się na bieżąco, w miarę pisania. Odpowiedzi Claude pojawiają się w całości.
+- **Pole wpisywania** zawija długi tekst i rośnie do sześciu linii; dłuższy szkic przewija się w środku pola.
+- **Kursor:** strzałki w lewo i w prawo, Home, End, Delete i Backspace działają w środku tekstu. Alt ze strzałką skacze o słowo, Ctrl+W usuwa słowo, Ctrl+U i Ctrl+K usuwają do początku i do końca.
+- **Strzałki w górę i w dół** chodzą po liniach szkicu, a na jego brzegu przywołują wcześniej wysłane wiadomości.
+- **Enter** wysyła, **Esc** przerywa odpowiedź albo czyści szkic, **Ctrl+C** kończy. Gładzik i PgUp/PgDn przewijają rozmowę.
+- **Odpowiedzi** są formatowane: `**pogrubienie**`, `*kursywa*`, `` `kod` ``, nagłówki `#`, bloki kodu, listy i cytaty. Szerokość linii liczy się w kolumnach terminala, więc emoji nie rozpychają ramki.
+- Okno przechwytuje mysz, więc tekst zaznacza się z wciśniętym klawiszem Option (w niektórych terminalach Shift).
+
+Odpowiedzi modeli lokalnych (Ollama) i Gemini pojawiają się na bieżąco. Odpowiedzi Claude pojawiają się w całości.
 
 Gdy modele rozmawiają ze sobą, a Ty zaczniesz pisać, czekają z kolejną turą, aż wyślesz wiadomość. Liczbę automatycznych odpowiedzi na jedną Twoją wiadomość ogranicza `session.ai_turns`.
 
@@ -58,19 +69,60 @@ Modele to sekcje `[models.<alias>]` w `config.toml`. Dostawcy: `ollama` (lokalni
 
 - **Klucz API** wpisuje się tylko w zamaskowanym polu okna: komendą `/key` albo gdy model wywoła `models_configure`. Trafia do pliku `.env` w katalogu danych (uprawnienia `0600`). Nie przechodzi przez rozmowę z modelem i nie trafia do `config.toml` ani do `outbound.log`.
 - Zmienna środowiskowa o tej samej nazwie (`ANTHROPIC_API_KEY`, `GEMINI_API_KEY`) ma pierwszeństwo przed plikiem.
-- **Dodanie modelu chmurowego** wymaga potwierdzenia jednym klawiszem. Model chmurowy dostaje Twoje wiadomości i fakty z pamięci; każde takie zapytanie jest zapisywane w `outbound.log`.
+- **Dodanie modelu chmurowego** wymaga potwierdzenia jednym klawiszem. Model chmurowy dostaje Twoje wiadomości i to, co dobrała pamięć; każde takie zapytanie jest zapisywane w `outbound.log`.
+- **Modele lokalne z rozumowaniem** (np. `qwen3`) potrafią długo myśleć przed odpowiedzią. Wpis `effort = "low"` albo `effort = "none"` w sekcji modelu skraca ten czas.
+
+## Wtyczki
+
+Wtyczka to katalog z plikiem `plugin.toml` w `plugins/` w katalogu danych. COMES skanuje ten katalog przy starcie i po `/plugins reload`, bez restartu. Wyłączona wtyczka nie istnieje dla modelu: nie ma jej narzędzi ani instrukcji.
+
+| Wtyczka | Rodzaj | Co daje |
+| :--- | :--- | :--- |
+| `memory` | wbudowana | Pamięć: graf faktów, historia rozmów, mały model pamięci. |
+| `filesystem` | wbudowana | Pliki: drzewo katalogów, czytanie, szukanie, zapis i edycja. |
+| `spacelithium` | wbudowana | Eksport pamięci do Obsidiana i do JSON z podglądem HTML. |
+
+Wtyczki wbudowane mają kod w programie, a manifest je włącza, wyłącza i konfiguruje. Ich manifesty trafiają do katalogu danych przy pierwszym uruchomieniu.
+
+**Wtyczka zewnętrzna** to dowolny program: skrypt albo binarka. Wystarczy katalog `plugins/<nazwa>/` z manifestem, w którym jest `kind = "external"`, `command` oraz lista `[[tools]]`. Gdy model wywoła narzędzie, COMES uruchamia program w katalogu wtyczki, podaje na standardowe wejście `{"tool": "<nazwa>", "arguments": {...}}` i czyta wynik ze standardowego wyjścia. Format manifestu z przykładem jest w [plugins/README.md](plugins/README.md).
+
+Wtyczka zewnętrzna to kod uruchamiany z Twoimi uprawnieniami, więc nie włącza się sama: po wrzuceniu do katalogu ma stan „wymaga zatwierdzenia”. Włączasz ją komendą `/plugins enable <nazwa>`; gdy o włączenie prosi model, COMES pyta Cię o zgodę. Zatwierdzenie dotyczy konkretnej zawartości katalogu, więc po zmianie plików wtyczki trzeba ją zatwierdzić ponownie. Proces wtyczki nie widzi kluczy API.
 
 ## Pamięć
 
-Pamięć to graf faktów w postaci „podmiot, relacja, obiekt”, wspólny dla wszystkich modeli i trwały między rozmowami. Jest pierwszym modułem COMES.
+Pamięć jest wspólna dla wszystkich modeli i trwała. Ma dwie części, obie z datami:
 
-- Przed każdą wypowiedzią model dostaje fakty dobrane do Twojego zdania oraz mapę obszarów pamięci (węzły z największą liczbą powiązań).
-- Gdy to nie wystarcza, model sam szuka (`memory_search`) i rozwija węzły (`memory_expand`).
-- Fakty zapisuje model przez `memory_save`, gdy podasz coś trwałego o sobie lub projekcie albo poprosisz o zapamiętanie.
-- Usunięcie (`memory_forget`) wymaga Twojego potwierdzenia.
-- Szukanie obejmuje nazwy węzłów (z tolerancją odmiany), ich rodzaje, właściwości i relacje. Działa na indeksie pełnotekstowym SQLite (FTS5) i nie wymaga polskich znaków.
+- **Graf faktów** w postaci „podmiot, relacja, obiekt”: fakty o Tobie i projektach, decyzje, zadania i błędy.
+- **Historia rozmów.** Każda rozmowa ma własny zapis i streszczenie. Nowa rozmowa nigdy nie nadpisuje poprzedniej.
 
-Sama rozmowa też jest zapisywana po każdej turze (`session.json`). Nowe uruchomienie zaczyna pustą rozmowę; `/resume` przywraca poprzednią.
+Pamięcią zarządza **mały model** wskazany w `memory.model` (w konfiguracji albo komendą `/memory model <nazwa>`):
+
+- **Przed odpowiedzią** dostaje Twoją wypowiedź i spis treści pamięci (fakty z datami, lista rozmów ze streszczeniami) i wskazuje, co pasuje znaczeniem i czasem. Dzięki temu „co ustaliliśmy wczoraj” albo „jakie mamy bugi” znajduje właściwe rzeczy bez wspólnych słów. Jeśli model pamięci nie odpowie w `memory.scout_timeout_s` sekund albo odpowie źle, pamięć dobiera kontekst wyszukiwaniem po słowach (FTS5).
+- **Po każdej turze** zapisuje nowe fakty, zadania, błędy i decyzje oraz aktualizuje streszczenie rozmowy. Wyłączenie: `/memory auto off`.
+
+Im szybszy model pamięci, tym mniej czekania; dobrze sprawdza się mały model lokalny albo szybki model chmurowy. Model pamięci chmurowy dostaje spis treści pamięci i ostatnią wymianę zdań.
+
+Model rozmowy ma też własne narzędzia: `memory_search` (pytanie w zwykłym języku), `memory_timeline` (rozmowy i fakty z ostatnich dni albo cały zapis jednej rozmowy), `memory_expand`, `memory_save` i `memory_forget` (wymaga Twojego potwierdzenia).
+
+## Pliki
+
+Wtyczka `filesystem` daje modelowi narzędzia `fs_tree`, `fs_read`, `fs_search`, `fs_write` i `fs_edit`. Ścieżki względne liczą się od katalogu, w którym uruchomiono COMES.
+
+- Czytanie w katalogu roboczym nie wymaga pytania.
+- Czytanie poza nim wymaga Twojej zgody, która obowiązuje dla danego katalogu do końca rozmowy.
+- Pliki wyglądające na sekrety (`.env`, klucze SSH, `*.pem`) wymagają zgody za każdym razem, a przy szukaniu są pomijane.
+- Plik z kluczami API COMES nie jest czytany ani zapisywany nigdy.
+- Każdy zapis i każda edycja wymagają zgody; pytanie pokazuje ścieżkę i skrót zmiany.
+- `fs_search` szuka dosłownego tekstu, nie wyrażeń regularnych.
+
+## Eksport pamięci
+
+Wtyczka `spacelithium` zapisuje pamięć do obejrzenia poza COMES (oba eksporty wymagają zgody na zapis):
+
+- `graph_export_obsidian`: każdy węzeł jako notatka Markdown z właściwościami, tagami i linkami `[[...]]` do sąsiadów. Katalog otwiera się w Obsidianie jako sejf.
+- `graph_export_spacelithium`: cały graf w JSON (węzły, krawędzie, wagi, daty, klastry) oraz plik HTML z interaktywnym podglądem 2D i 3D, który działa w przeglądarce bez internetu.
+
+Wystarczy poprosić w rozmowie, np. „wyeksportuj pamięć do ~/Documents/comes-graf”.
 
 ## Dane i konfiguracja
 
@@ -78,22 +130,24 @@ Katalog danych to `$COMES_HOME`, a domyślnie `~/.comes` (uprawnienia `0700`). J
 
 | Plik | Zawartość |
 | :--- | :--- |
-| `config.toml` | Modele, model domyślny, nazwa użytkownika, limity. Tworzony przy pierwszym uruchomieniu. |
+| `config.toml` | Modele, model domyślny, nazwa użytkownika, ustawienia pamięci i rozmowy. Tworzony przy pierwszym uruchomieniu. |
 | `.env` | Klucze API wpisane w oknie. |
 | `identity.md` | Opcjonalnie: Twój opis tego, jaki COMES ma być. Doklejany do wiadomości systemowej. |
-| `graph.db` | Pamięć (SQLite). |
-| `session.json` | Ostatnia rozmowa. |
+| `graph.db` | Pamięć: graf faktów i historia rozmów (SQLite). |
+| `plugins/` | Wtyczki, każda w swoim katalogu z `plugin.toml`. |
 | `outbound.log` | Każde zapytanie wysłane do modelu: który model, czy chmura, co wysłano. |
 
 ## Struktura
 
 | Crate | Rola |
 | :--- | :--- |
-| `comes-core` | Rdzeń: konfiguracja, klucze, sesja rozmowy z pętlą narzędzi, moduły, handoff. |
-| `comes-graph` | Moduł pamięci: graf `petgraph` z zapisem do SQLite, indeks FTS5, dobieranie kontekstu. |
+| `comes-core` | Rdzeń: konfiguracja, klucze, sesja rozmowy z pętlą narzędzi, rejestr wtyczek i wtyczki wbudowane, handoff. |
+| `comes-graph` | Graf `petgraph` z zapisem do SQLite, znaczniki czasu, indeks FTS5, dziennik rozmów. |
 | `comes-llm` | Adaptery modeli: Ollama, Anthropic, Gemini. Narzędzia i strumieniowanie w formacie każdego dostawcy. |
 | `comes-cli` | Polecenie `comes`: okno rozmowy (`ratatui`) i tryb liniowy. |
-| `comes-ipc`, `comes-sandbox`, `comes-system1` | Zamrożone. Gniazdo dla innych nakładek, piaskownica UTM i szybki router zdań. Zostają w repozytorium, ale nie są rozwijane, dopóki rdzeń nie jest gotowy. Rdzeń nie zależy od piaskownicy. |
+| `comes-ipc`, `comes-sandbox`, `comes-system1` | Zamrożone. Gniazdo dla innych nakładek, piaskownica UTM i szybki router zdań. Zostają w repozytorium, ale nie są rozwijane, dopóki rdzeń nie jest gotowy. |
+
+Katalog `plugins/` w repozytorium zawiera manifesty wtyczek wbudowanych i opis formatu.
 
 Poza rozmową istnieją polecenia dla skryptów (`comes fact`, `comes ask`, `comes graph`, `comes handoff`, `comes models` i inne); listę pokazuje `comes --help`.
 
@@ -102,9 +156,9 @@ Decyzje architektoniczne są w [DECISIONS.md](DECISIONS.md), historia projektu w
 ## Czego jeszcze nie ma
 
 - Strumieniowania odpowiedzi Claude.
+- Piaskownicy dla wtyczek zewnętrznych: działają z uprawnieniami użytkownika, a jedynym zabezpieczeniem jest zatwierdzenie.
+- Wyrażeń regularnych w `fs_search` i cofania zmian w plikach.
 - Rozmowy przez demona (`comes serve`); rozmowa działa tylko w jednym procesie.
-- Edycji szkicu w środku linii (kursor jest zawsze na końcu).
-- Cichego zapisywania faktów w tle; fakty zapisuje model, gdy uzna to za potrzebne.
 - Dostawców innych niż Ollama, Anthropic i Gemini.
-- ToolForge (tworzenie własnych narzędzi) i pracy w piaskownicy.
+- Tabel i linków w formatowaniu odpowiedzi; są pokazywane tak, jak przyszły.
 - Instalatora: binarkę trzeba zbudować samemu.

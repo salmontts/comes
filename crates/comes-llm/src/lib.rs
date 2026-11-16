@@ -137,6 +137,9 @@ pub struct ChatRequest {
     /// Narzędzia dostępne modelowi w tym zapytaniu.
     pub tools: Vec<ToolDefinition>,
     pub max_tokens: u32,
+    /// Krótkie zadanie pomocnicze (np. praca pamięci): model ma odpowiedzieć od razu, bez rozumowania.
+    /// Adapter, który nie umie tego wyłączyć, ignoruje to pole.
+    pub quick: bool,
 }
 
 impl ChatRequest {
@@ -248,7 +251,8 @@ pub struct ModelConfig {
     /// Tylko Anthropic: gdy model odmówi, API ponawia zapytanie na modelu zastępczym.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub fallbacks: bool,
-    /// Tylko Anthropic: `low`, `medium`, `high`, `xhigh` albo `max`.
+    /// Ile rozumowania przed odpowiedzią. Anthropic: `low`, `medium`, `high`, `xhigh` albo `max`.
+    /// Ollama (modele z rozumowaniem): `none`, `low`, `medium` albo `high`; `none` daje najszybsze odpowiedzi.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
 }
@@ -297,6 +301,7 @@ pub fn build_with(config: &ModelConfig, lookup: &dyn Fn(&str) -> Option<String>)
             api_key: config.api_key_env.as_deref().and_then(lookup),
             model: config.model.clone(),
             base_url: config.base_url.clone().unwrap_or_else(|| DEFAULT_OLLAMA_URL.into()),
+            effort: config.effort.clone(),
         }),
     })
 }

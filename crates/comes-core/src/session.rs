@@ -950,6 +950,7 @@ impl Session {
                 // W ostatniej rundzie model nie dostaje narzędzi, więc musi odpowiedzieć tekstem.
                 tools: if round < MAX_TOOL_ROUNDS { tools.clone() } else { Vec::new() },
                 max_tokens: ANSWER_MAX_TOKENS,
+                quick: false,
             };
             let (pieces, mut incoming) = tokio::sync::mpsc::unbounded_channel::<String>();
             let outcome = {

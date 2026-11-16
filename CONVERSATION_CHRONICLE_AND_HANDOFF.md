@@ -162,4 +162,8 @@ Model przejmujący tę rozmowę powinien zweryfikować poniższe kwestie technic
 
 **Po teście Adriana (13.11.2026):** tożsamość, dodawanie modelu i pole klucza działają u niego na żywo, także z Gemini. Dołożone: FTS5, strumieniowanie (Ollama, Gemini), zapis i przywracanie rozmowy, zapis wyników narzędzi między modelami, przewijanie gładzikiem, dostęp modelu do README, odpięcie piaskownicy od rdzenia. Folder jest lokalnym repozytorium git; notatki są w `docs/notes/`. Repozytorium na GitHubie nie powstało, bo na maszynie nie ma `gh` ani logowania do GitHuba.
 
-**Następny krok:** Adrian loguje się do GitHuba i wypycha repozytorium; potem jego uwagi po kolejnym teście.
+**Repozytorium:** Adrian wypchnął projekt na GitHub (`origin`, prywatne).
+
+**Przebudowa po testach bojowych (16.11.2026, ADR-014):** pamięć z małym modelem (wybór kontekstu po znaczeniu i czasie, zapis ustaleń i streszczenie po każdej turze), znaczniki czasu w grafie, historia rozmów w SQLite bez nadpisywania, wtyczki z `plugin.toml` (wbudowane i zewnętrzne z zatwierdzaniem), wtyczki `filesystem` i `spacelithium`, `/retry`, przebudowane okno (zawijanie pola, kursor, szerokość Unicode, Markdown). Sprawdzone testami i na żywo na lokalnym `qwen3.8`.
+
+**Następny krok:** test Adriana z szybkim modelem pamięci (np. Gemini Flash przez `/memory model`), ocena okna i eksportów. Otwarte: piaskownica dla wtyczek zewnętrznych, strumieniowanie Claude.

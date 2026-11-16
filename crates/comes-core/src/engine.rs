@@ -287,7 +287,8 @@ impl Engine {
         self.log_outbound(serde_json::json!({
             "alias": alias, "model": model.model, "cloud": model.provider.is_cloud(), "purpose": "memory", "query": user,
         }))?;
-        let request = ChatRequest { system: Some(system), user, max_tokens, ..Default::default() };
+        // `quick`: bez rozumowania, bo to krótkie zadanie i liczy się czas.
+        let request = ChatRequest { system: Some(system), user, max_tokens, quick: true, ..Default::default() };
         match tokio::time::timeout(timeout, provider.complete(&request)).await {
             Ok(response) => Ok(response?.text),
             Err(_) => Err(CoreError::Memory(format!("model pamięci \"{alias}\" nie odpowiedział w ciągu {} s", timeout.as_secs()))),

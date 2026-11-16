@@ -5,6 +5,7 @@
 //! działa, CLI otwiera silnik samo i woła te same metody w swoim procesie.
 
 mod chat;
+mod text;
 mod tui;
 
 use std::path::{Path, PathBuf};

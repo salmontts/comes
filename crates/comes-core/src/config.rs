@@ -29,6 +29,8 @@ max_hops = 2
 provider = "ollama"
 model = "qwen3.8"
 # base_url = "http://localhost:11434/v1"
+# Modele z rozumowaniem: ile namysłu przed odpowiedzią ("none", "low", "medium", "high"). Mniej to szybciej.
+# effort = "low"
 
 # Modele chmurowe. Dostają wyłącznie wycięty kontekst z grafu, a każde
 # takie zapytanie jest zapisywane w outbound.log. Klucz API podajesz

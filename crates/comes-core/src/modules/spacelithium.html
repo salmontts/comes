@@ -24,6 +24,7 @@ canvas.drag{cursor:grabbing}
 #info li{cursor:pointer;margin:2px 0}
 #info li:hover{color:var(--accent)}
 #info .rel{color:var(--dim)}
+@media (max-width:640px){#info{top:auto;bottom:76px;left:12px;right:12px;width:auto;max-height:42vh}}
 #legend{left:12px;bottom:12px;max-width:min(360px,calc(100vw - 24px));display:flex;flex-wrap:wrap;gap:4px 12px;color:var(--dim)}
 #legend span{display:inline-flex;align-items:center;gap:5px;white-space:nowrap}
 #legend i{width:10px;height:10px;border-radius:50%;display:inline-block}
@@ -52,7 +53,7 @@ const edges = DATA.edges.map(e => ({...e, a: byId.get(e.source), b: byId.get(e.t
 for (const e of edges) { e.a.links.push({other: e.b, relation: e.relation, out: true}); e.b.links.push({other: e.a, relation: e.relation, out: false}); }
 
 let three = false, alpha = 1, zoom = 1, panX = 0, panY = 0, rotX = 0.35, rotY = 0.5;
-let selected = null, hovered = null, query = '', dragNode = null, dragging = false, moved = false, lastX = 0, lastY = 0;
+let selected = null, hovered = null, query = '', dragNode = null, dragging = false, moved = false, lastX = 0, lastY = 0, fitted = false;
 
 function step() {
   const repel = 2600, spring = 0.02, length = 70, gravity = 0.012;
@@ -105,6 +106,8 @@ function draw() {
   if (canvas.width !== w * ratio || canvas.height !== h * ratio) { canvas.width = w * ratio; canvas.height = h * ratio; }
   ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
   ctx.clearRect(0, 0, w, h);
+  // Dopasowanie wymaga znanego rozmiaru okna, a ten bywa zerowy tuż po otwarciu strony.
+  if (!fitted) fitted = fit();
   nodes.forEach(project);
   const focus = selected || hovered;
   const near = focus ? new Set([focus, ...focus.links.map(l => l.other)]) : null;
@@ -155,9 +158,11 @@ function show(n) {
 }
 
 function fit() {
-  nodes.forEach(n => { n.scale = 1; });
+  const w = canvas.clientWidth, h = canvas.clientHeight;
+  if (!w || !h) return false;
   const span = Math.max(1, ...nodes.map(n => Math.hypot(n.x, n.y, three ? n.z : 0)));
-  zoom = Math.min(canvas.clientWidth, canvas.clientHeight) / (2.4 * span); panX = panY = 0;
+  zoom = Math.max(0.05, Math.min(w, h) / (2.4 * span)); panX = panY = 0;
+  return true;
 }
 
 canvas.addEventListener('pointerdown', e => {
@@ -176,8 +181,13 @@ canvas.addEventListener('pointerup', e => {
   dragging = false; dragNode = null; canvas.classList.remove('drag');
   if (!moved) show(pick(e.clientX, e.clientY));
 });
-canvas.addEventListener('wheel', e => { e.preventDefault(); zoom = Math.max(0.1, Math.min(8, zoom * Math.exp(-e.deltaY * 0.0015))); }, {passive: false});
-document.getElementById('mode').onclick = e => { three = !three; e.target.classList.toggle('on', three); alpha = 1; };
+canvas.addEventListener('wheel', e => { e.preventDefault(); zoom = Math.max(0.05, Math.min(8, zoom * Math.exp(-e.deltaY * 0.0015))); }, {passive: false});
+window.addEventListener('resize', () => { fitted = false; });
+document.getElementById('mode').onclick = e => {
+  three = !three; e.target.classList.toggle('on', three); alpha = 1; fitted = false;
+  // W widoku płaskim wszystkie węzły leżą na jednej płaszczyźnie; bez rozrzutu w głąb układ 3D by z niej nie wyszedł.
+  if (three) nodes.forEach(n => { n.z = (Math.random() - 0.5) * 140; });
+};
 document.getElementById('fit').onclick = fit;
 document.getElementById('q').oninput = e => { query = e.target.value.trim().toLowerCase(); };
 document.getElementById('q').onkeydown = e => { if (e.key === 'Enter') { const hit = nodes.find(matches); if (hit) show(hit); } };
@@ -187,7 +197,7 @@ const kinds = new Map(); nodes.forEach(n => kinds.set(n.kind, (kinds.get(n.kind)
 document.getElementById('legend').innerHTML = [...kinds].sort((a, b) => b[1] - a[1]).slice(0, 14)
   .map(([kind, count]) => `<span><i style="background:${color(kind)}"></i>${esc(kind)} ${count}</span>`).join('');
 for (let i = 0; i < 120; i++) step();
-fit(); frame();
+frame();
 </script>
 </body>
 </html>
