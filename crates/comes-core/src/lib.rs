@@ -3,6 +3,7 @@
 //! W rozmowie model jest samym COMES: dostaje tożsamość, stan modeli, instrukcje wpiętych
 //! modułów i narzędzia, którymi zarządza sobą i pamięcią (`session`, `modules`).
 
+pub mod clock;
 mod config;
 mod engine;
 mod extract;
@@ -18,11 +19,11 @@ pub use comes_llm::{
     ToolResult,
 };
 pub use comes_system1::{Decision, Latency, LayerReport, Outcome};
-pub use config::{default_home, Autonomy, Config, ContextConfig, RouterConfig, SessionConfig, System1Config, DEFAULT_CONFIG};
+pub use config::{default_home, Autonomy, Config, ContextConfig, MemoryConfig, RouterConfig, SessionConfig, System1Config, DEFAULT_CONFIG};
 pub use engine::{tag_message, Answer, Context, Engine, Fact, Handoff, ProviderFactory, Said};
 pub use extract::parse_facts;
 pub use router::{Depth, Intent, Route};
-pub use modules::{MemoryModule, Module, ToolOutcome};
+pub use modules::{CONSOLIDATE_MARK, SCOUT_MARK, Ctx, Exchange, ExternalModule, FilesystemModule, MemoryModule, Module, Plugin, PluginKind, PluginState, Plugins, SpacelithiumModule, ToolOutcome};
 pub use session::{Event, Layout, Session, SessionSink, HELP, MAX_TOOL_ROUNDS};
 pub use handoff::{ConfiguredTarget, HandoffConfig, HandoffTarget, Profile, SinkKind};
 
@@ -40,6 +41,8 @@ pub enum CoreError {
     Extraction(String),
     #[error("przekazanie: {0}")]
     Handoff(String),
+    #[error("pamięć: {0}")]
+    Memory(String),
     #[error("router: {0}")]
     Router(String),
 }

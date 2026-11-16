@@ -35,6 +35,23 @@ struct RawFact {
     object_kind: String,
 }
 
+/// Fakty z już sparsowanej tablicy JSON. Elementy niepełne albo w złym kształcie są pomijane.
+pub fn facts_from_value(value: &serde_json::Value) -> Vec<Fact> {
+    let items = value.as_array().map(Vec::as_slice).unwrap_or(&[]);
+    items
+        .iter()
+        .filter_map(|item| serde_json::from_value::<RawFact>(item.clone()).ok())
+        .filter(|f| ![&f.subject, &f.relation, &f.object].iter().any(|s| s.trim().is_empty()))
+        .map(RawFact::into_fact)
+        .collect()
+}
+
+/// Pierwszy obiekt JSON w odpowiedzi modelu. Toleruje tekst i znaczniki kodu wokół niego.
+pub fn json_object(answer: &str) -> Option<serde_json::Value> {
+    let (start, end) = (answer.find('{')?, answer.rfind('}')?);
+    serde_json::from_str(answer.get(start..=end)?).ok().filter(serde_json::Value::is_object)
+}
+
 /// Parsuje odpowiedź modelu. Toleruje tekst i znaczniki kodu wokół tablicy.
 pub fn parse_facts(answer: &str) -> Result<Vec<Fact>> {
     let (start, end) = match (answer.find('['), answer.rfind(']')) {
@@ -50,15 +67,21 @@ pub fn parse_facts(answer: &str) -> Result<Vec<Fact>> {
     Ok(raw
         .into_iter()
         .filter(|f| ![&f.subject, &f.relation, &f.object].iter().any(|s| s.trim().is_empty()))
-        .map(|f| Fact {
-            subject: f.subject.trim().to_string(),
-            subject_kind: f.subject_kind.trim().to_string(),
-            relation: f.relation.trim().to_string(),
-            object: f.object.trim().to_string(),
-            object_kind: f.object_kind.trim().to_string(),
-            weight: 1.0,
-        })
+        .map(RawFact::into_fact)
         .collect())
+}
+
+impl RawFact {
+    fn into_fact(self) -> Fact {
+        Fact {
+            subject: self.subject.trim().to_string(),
+            subject_kind: self.subject_kind.trim().to_string(),
+            relation: self.relation.trim().to_string(),
+            object: self.object.trim().to_string(),
+            object_kind: self.object_kind.trim().to_string(),
+            weight: 1.0,
+        }
+    }
 }
 
 #[cfg(test)]

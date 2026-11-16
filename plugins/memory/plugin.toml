@@ -1,0 +1,7 @@
+# Wtyczka COMES: pamięć.
+# Wbudowana (kod w Rust jest częścią programu), ale sterowana tym plikiem:
+# enabled = false wyłącza ją razem z jej narzędziami i dobieraniem kontekstu.
+name = "memory"
+kind = "builtin"
+enabled = true
+description = "Pamięć: graf faktów, historia rozmów i mały model, który dobiera kontekst oraz zapisuje ustalenia."

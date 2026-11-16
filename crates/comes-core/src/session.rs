@@ -1,22 +1,25 @@
 //! Otwarta rozmowa: kto odpowiada, co widzi, jakie ma narzędzia.
 //!
 //! Model sam decyduje, co zrobić ze zdaniem użytkownika: dostaje tożsamość COMES, stan modeli,
-//! instrukcje wpiętych modułów i narzędzia, które może wołać w pętli. Sesja niczego nie zgaduje
+//! instrukcje włączonych wtyczek i narzędzia, które może wołać w pętli. Sesja niczego nie zgaduje
 //! z treści zdania. Jawne są tylko `/komendy`.
 //!
 //! Sesja nie zna interfejsu. Zdarzenia oddaje przez [`SessionSink`], więc ten sam kod obsługuje
 //! okno TUI, tryb liniowy i testy.
 
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
+use comes_graph::SessionInfo;
 use comes_llm::{ChatMessage, ChatRequest, ModelConfig, ProviderKind, Readiness, Role, ToolCall, ToolDefinition, ToolResult};
 use comes_system1::sanitize;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::engine::tag_message;
-use crate::modules::{arg, required, tool, MemoryModule, Module, ToolOutcome};
+use crate::clock;
+use crate::engine::{tag_message, Said};
+use crate::modules::{arg, required, tool, Ctx, Env, Exchange, Plugins, ToolOutcome};
 use crate::Engine;
 
 /// Ile razy model może wywołać narzędzia w jednej turze, zanim musi odpowiedzieć tekstem.
@@ -24,17 +27,19 @@ pub const MAX_TOOL_ROUNDS: usize = 8;
 const ANSWER_MAX_TOKENS: u32 = 16_000;
 /// Ile znaków wyniku narzędzia zostaje w rozmowie na następne wypowiedzi.
 const TOOL_LOG_CHARS: usize = 600;
-/// Plik z ostatnią rozmową w katalogu danych.
-const SESSION_FILE: &str = "session.json";
+/// Ile rozmów pokazuje `/resume list`.
+const RESUME_LIST: usize = 10;
 /// Dokumentacja COMES wkompilowana w program, żeby model mógł ją przeczytać.
 const MANUAL: &str = include_str!("../../../README.md");
 
 pub const HELP: &str = "\
-Pisz zwykłymi zdaniami w dowolnym języku. Model sam używa narzędzi (modele, okna, pamięć).
+Pisz zwykłymi zdaniami w dowolnym języku. Model sam używa narzędzi (modele, okna, pamięć, pliki).
 Komendy:
   /models                      modele i ich stan
   /model <nazwa>               zmienia rozmówcę; rozmowa trwa dalej
-  /new [model]                 nowa, pusta rozmowa
+  /new [model]                 nowa, pusta rozmowa (poprzednia zostaje zapisana)
+  /resume [list|numer]         przywraca ostatnią rozmowę, pokazuje listę albo wczytuje wskazaną
+  /retry                       ponawia ostatnią wiadomość po błędzie albo przerwaniu
   /key <dostawca|model> [nazwa-modelu]   klucz API w zamaskowanym polu; dodaje model, jeśli go nie ma
   /alias <model> <ksywka>      nadaje modelowi ksywkę
   /default <model>             model, z którym rozmowa zaczyna się następnym razem
@@ -43,10 +48,10 @@ Komendy:
   /group <a> <b> ...           wszyscy odpowiadają po kolei w jednym oknie
   /single                      powrót do jednego rozmówcy
   @<nazwa> <treść>             wiadomość tylko do jednego modelu
-  /memory <słowa>              szukanie w pamięci
-  /handoff <cel> <zadanie>     przekazuje zadanie z kontekstem z pamięci do innego narzędzia
-  /modules                     wpięte moduły
-  /resume                      przywraca ostatnią zapisaną rozmowę";
+  /memory [pytanie]            stan pamięci albo szukanie w niej
+  /memory model <nazwa>        model pamięci; /memory auto on|off, /memory scout on|off
+  /plugins                     wtyczki; /plugins enable|disable <nazwa>, /plugins reload
+  /handoff <cel> <zadanie>     przekazuje zadanie z kontekstem z pamięci do innego narzędzia";
 
 /// Układ rozmowy. Wartościami są aliasy modeli z konfiguracji.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -80,6 +85,8 @@ impl Layout {
 pub enum Event {
     /// Komunikat od samego COMES (zmiana układu, wynik komendy).
     Notice(String),
+    /// Co COMES robi w tle, zanim model zacznie odpowiadać albo po jego odpowiedzi (np. praca pamięci).
+    Status(String),
     /// Model zaczyna odpowiadać; odpowiedź przyjdzie jako `Reply`.
     Speaking { author: String },
     /// Kolejny fragment odpowiedzi, która jeszcze trwa. Cała odpowiedź przyjdzie jako `Reply`.
@@ -97,6 +104,10 @@ pub enum Event {
         output_tokens: Option<u64>,
         elapsed: Duration,
     },
+    /// Fakty, które pamięć sama zapisała po turze.
+    Remembered(Vec<String>),
+    /// Ostatnia wiadomość użytkownika jest wysyłana ponownie.
+    Retry { text: String },
     Error { author: Option<String>, message: String },
     /// Rozmowa modeli wstrzymana, bo użytkownik zaczął pisać.
     Paused,
@@ -129,32 +140,35 @@ impl<F: FnMut(Event)> SessionSink for F {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-struct Utterance {
-    author: String,
-    text: String,
-    by_user: bool,
+/// Jedna wypowiedź w rozmowie, w postaci zapisywanej w dzienniku.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub(crate) struct Utterance {
+    pub(crate) author: String,
+    pub(crate) text: String,
+    pub(crate) by_user: bool,
     /// W podzielonym oknie bez połączenia wypowiedź widzi tylko jeden model.
+    #[serde(default)]
     only_for: Option<String>,
     /// Zapis tego, co narzędzia zwróciły w tej turze. Modele widzą go w kolejnych wypowiedziach,
     /// także po zmianie rozmówcy; użytkownikowi nie jest pokazywany.
     #[serde(default)]
-    tool_log: bool,
+    pub(crate) tool_log: bool,
+    /// Do którego modelu użytkownik skierował wypowiedź (`@nazwa`).
+    #[serde(default)]
+    to: Option<String>,
 }
 
-#[derive(Serialize, Deserialize)]
-struct Saved {
-    layout: Layout,
-    transcript: Vec<Utterance>,
-}
-
-/// Stan jednej rozmowy. Żyje tak długo, jak okno; trwałe jest tylko to, co trafi do pamięci.
+/// Stan jednej rozmowy. Każda rozmowa ma własny wiersz w dzienniku; nowa nigdy nie nadpisuje poprzedniej.
 pub struct Session {
     layout: Layout,
     transcript: Vec<Utterance>,
-    modules: Vec<Box<dyn Module>>,
+    plugins: Plugins,
     /// Opis modeli i ich gotowości. Budowany raz i po każdej zmianie konfiguracji.
     models_block: Option<String>,
+    /// Numer tej rozmowy w dzienniku. Powstaje przy pierwszej wypowiedzi.
+    id: Option<i64>,
+    /// Czy od ostatniego zapisu coś się zmieniło.
+    dirty: bool,
 }
 
 fn provider_kind(spoken: &str) -> Option<ProviderKind> {
@@ -183,13 +197,30 @@ fn readiness_text(readiness: &Readiness) -> String {
     }
 }
 
+fn on_off(word: &str) -> Option<bool> {
+    match word.to_lowercase().as_str() {
+        "on" | "tak" | "wl" | "włącz" | "wlacz" | "true" => Some(true),
+        "off" | "nie" | "wyl" | "wyłącz" | "wylacz" | "false" => Some(false),
+        _ => None,
+    }
+}
+
 impl Session {
+    /// Nowa rozmowa. Katalogiem roboczym wtyczek jest katalog, w którym uruchomiono program.
     pub fn new(engine: &Engine) -> Self {
+        Self::new_in(engine, std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
+    }
+
+    /// Nowa rozmowa z podanym katalogiem roboczym.
+    pub fn new_in(engine: &Engine, cwd: PathBuf) -> Self {
+        let reserved = Self::core_tools().into_iter().map(|t| t.name).collect();
         Self {
             layout: Layout::Single(engine.config().default_model.clone()),
             transcript: Vec::new(),
-            modules: vec![Box::new(MemoryModule)],
+            plugins: Plugins::load(Env { home: engine.home().map(PathBuf::from), cwd }, reserved),
             models_block: None,
+            id: None,
+            dirty: false,
         }
     }
 
@@ -197,9 +228,20 @@ impl Session {
         &self.layout
     }
 
-    /// Wpięte moduły ze stanem, np. `memory (węzłów: 12)`.
+    /// Włączone wtyczki ze stanem, np. `memory (węzłów: 12, …)`.
     pub fn modules(&self, engine: &Engine) -> Vec<String> {
-        self.modules.iter().map(|m| format!("{} ({})", m.name(), m.status(engine))).collect()
+        self.plugins
+            .active()
+            .map(|m| match m.status(engine) {
+                status if status.is_empty() => m.name().to_string(),
+                status => format!("{} ({status})", m.name()),
+            })
+            .collect()
+    }
+
+    /// Nazwy wszystkich wtyczek, także wyłączonych. Do podpowiedzi w interfejsie.
+    pub fn plugin_names(&self) -> Vec<String> {
+        self.plugins.items().iter().map(|p| p.name.clone()).collect()
     }
 
     /// Ostatnia odpowiedź modelu w tej rozmowie.
@@ -207,46 +249,97 @@ impl Session {
         self.transcript.iter().rev().find(|u| !u.by_user && !u.tool_log).map(|u| u.text.as_str())
     }
 
-    fn file(engine: &Engine) -> Option<std::path::PathBuf> {
-        engine.home().map(|home| home.join(SESSION_FILE))
+    fn ctx(&self) -> Ctx {
+        Ctx { session: self.id }
     }
 
-    /// Czy w katalogu danych jest zapisana wcześniejsza rozmowa.
+    fn push(&mut self, utterance: Utterance) {
+        self.transcript.push(utterance);
+        self.dirty = true;
+    }
+
+    /// Czy w dzienniku jest wcześniejsza rozmowa do przywrócenia.
     pub fn has_saved(engine: &Engine) -> bool {
-        Self::file(engine).is_some_and(|path| path.exists())
+        engine.sessions().list(1).is_ok_and(|sessions| !sessions.is_empty())
     }
 
-    /// Zapisuje rozmowę na dysk po każdej turze. Błąd zapisu nie przerywa rozmowy.
-    fn save(&self, engine: &Engine) {
-        let Some(path) = Self::file(engine).filter(|_| !self.transcript.is_empty()) else { return };
-        let saved = Saved { layout: self.layout.clone(), transcript: self.transcript.clone() };
-        let Ok(body) = serde_json::to_vec(&saved) else { return };
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            // Rozmowa jest prywatna tak samo jak pamięć.
-            options.mode(0o600);
+    /// Zapisuje rozmowę we własnym wierszu dziennika. Błąd zapisu nie przerywa rozmowy.
+    fn save(&mut self, engine: &Engine) {
+        if !self.dirty || self.transcript.is_empty() {
+            return;
         }
-        if let Ok(mut file) = options.open(path) {
-            let _ = std::io::Write::write_all(&mut file, &body);
+        let now = clock::now();
+        let Ok(layout) = serde_json::to_string(&self.layout) else { return };
+        if self.id.is_none() {
+            self.id = engine.sessions().create(now, &layout).ok();
+        }
+        let (Some(id), Ok(transcript)) = (self.id, serde_json::to_string(&self.transcript)) else { return };
+        let messages = self.transcript.iter().filter(|u| !u.tool_log).count();
+        if engine.sessions().save(id, now, &layout, &transcript, messages).is_ok() {
+            self.dirty = false;
         }
     }
 
-    fn resume(&mut self, engine: &Engine, sink: &mut dyn SessionSink) -> ToolOutcome {
-        let path = Self::file(engine).filter(|p| p.exists()).ok_or("Nie ma zapisanej rozmowy.")?;
-        let body = std::fs::read(&path).map_err(|e| e.to_string())?;
-        let saved: Saved = serde_json::from_slice(&body).map_err(|e| format!("zapisana rozmowa jest uszkodzona: {e}"))?;
+    fn session_line(info: &SessionInfo, now: i64) -> String {
+        let summary = if info.summary.is_empty() { "bez streszczenia" } else { info.summary.as_str() };
+        format!(
+            "#{} · {} ({}) · wypowiedzi: {} · {summary}",
+            info.id,
+            clock::date_time(info.updated_at),
+            clock::relative_day(info.updated_at, now),
+            info.messages
+        )
+    }
+
+    /// `/resume` przywraca ostatnią inną rozmowę, `/resume list` pokazuje listę, `/resume <numer>` wczytuje wskazaną.
+    /// Bieżąca rozmowa zostaje w dzienniku pod własnym numerem.
+    fn resume(&mut self, engine: &Engine, which: &str, sink: &mut dyn SessionSink) -> ToolOutcome {
+        self.save(engine);
+        let now = clock::now();
+        let others: Vec<SessionInfo> = engine
+            .sessions()
+            .list(RESUME_LIST + 1)
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .filter(|s| Some(s.id) != self.id)
+            .take(RESUME_LIST)
+            .collect();
+        if matches!(which, "list" | "lista" | "ls") {
+            if others.is_empty() {
+                return Ok("Nie ma innych zapisanych rozmów.".into());
+            }
+            let lines: Vec<String> = others.iter().map(|s| Self::session_line(s, now)).collect();
+            return Ok(format!("Zapisane rozmowy (wczytanie: /resume <numer>):\n{}", lines.join("\n")));
+        }
+        let id = match which {
+            "" => others.first().map(|s| s.id).ok_or("Nie ma zapisanej rozmowy.")?,
+            number => number.trim_start_matches('#').parse::<i64>().map_err(|_| "Podaj numer rozmowy z /resume list.")?,
+        };
+        if Some(id) == self.id {
+            return Err("To jest bieżąca rozmowa.".into());
+        }
+        let record = engine.sessions().get(id).map_err(|e| e.to_string())?.filter(|r| r.info.messages > 0);
+        let record = record.ok_or_else(|| format!("Nie ma rozmowy #{id}. Lista: /resume list."))?;
+        let transcript: Vec<Utterance> =
+            serde_json::from_str(&record.transcript).map_err(|e| format!("zapis rozmowy #{id} jest uszkodzony: {e}"))?;
         // Model z zapisanej rozmowy mógł zniknąć z konfiguracji.
-        let known = saved.layout.members().iter().all(|m| engine.config().models.contains_key(*m));
-        self.layout = if known { saved.layout } else { Layout::Single(engine.config().default_model.clone()) };
-        self.transcript = saved.transcript;
+        let layout = serde_json::from_str::<Layout>(&record.layout)
+            .ok()
+            .filter(|layout| layout.members().iter().all(|m| engine.config().models.contains_key(*m)));
+        self.layout = layout.unwrap_or_else(|| Layout::Single(engine.config().default_model.clone()));
+        self.transcript = transcript;
+        self.id = Some(id);
+        self.dirty = false;
         self.models_block = None;
         for utterance in self.transcript.iter().filter(|u| !u.tool_log) {
             sink.event(Event::Replayed { author: utterance.author.clone(), text: utterance.text.clone(), by_user: utterance.by_user });
         }
-        Ok(format!("Przywrócono rozmowę ({} wypowiedzi). Rozmówca: {}.", self.transcript.iter().filter(|u| !u.tool_log).count(), self.layout.describe()))
+        Ok(format!(
+            "Przywrócono rozmowę #{id} z {} ({} wypowiedzi). Rozmówca: {}.",
+            clock::date_time(record.info.updated_at),
+            record.info.messages,
+            self.layout.describe()
+        ))
     }
 
     /// Obsługuje jedną linię od użytkownika. Błędy modeli nie przerywają sesji: przychodzą jako zdarzenia.
@@ -259,7 +352,7 @@ impl Session {
             self.command(engine, command, sink).await;
         } else {
             match self.addressed(engine, &line) {
-                Ok((target, text)) => self.converse(engine, Some(text), target, sink).await,
+                Ok((target, text)) => self.turn(engine, Some(text), target, sink).await,
                 Err(message) => sink.event(Event::Error { author: None, message }),
             }
         }
@@ -308,16 +401,13 @@ impl Session {
                 if !matches!(self.layout, Layout::Split { linked: true, .. }) {
                     Err("Kolejna runda działa tylko w rozmowie modeli (/talk <model>).".into())
                 } else {
-                    return self.converse(engine, None, None, sink).await;
+                    return self.turn(engine, None, None, sink).await;
                 }
             }
-            ("memory" | "pamiec", []) => need("słowa do wyszukania"),
-            ("memory" | "pamiec", _) => {
-                let args = json!({"query": rest});
-                self.module_call(engine, sink, "memory_search", &args).await.unwrap_or_else(|| Err("Moduł pamięci nie jest wpięty.".into()))
-            }
-            ("resume" | "wznow", _) => self.resume(engine, sink),
-            ("modules" | "moduly", _) => Ok(format!("Wpięte moduły: {}.", self.modules(engine).join(", "))),
+            ("retry" | "ponow" | "powtorz", _) => return self.retry(engine, sink).await,
+            ("memory" | "pamiec", words) => self.memory_command(engine, sink, words, rest).await,
+            ("plugins" | "wtyczki" | "modules" | "moduly", words) => self.plugins_command(words),
+            ("resume" | "wznow", _) => self.resume(engine, rest, sink),
             ("handoff", [target, task @ ..]) if !task.is_empty() => self.handoff(engine, target, &task.join(" ")).await,
             ("handoff", _) => need(&format!("cel ({}) i zadanie", engine.handoff_names().join(", "))),
             (other, _) => Err(format!("Nie znam komendy /{other}. /help pokazuje dostępne.")),
@@ -367,6 +457,9 @@ impl Session {
             if *alias == config.default_model {
                 marks.push_str(" [domyślny]");
             }
+            if alias == config.memory_model() {
+                marks.push_str(" [model pamięci]");
+            }
             lines.push(format!("- {alias}: {} ({}, {place}), {state}{marks}", model.model, provider_name(model.provider)));
         }
         let block = lines.join("\n");
@@ -377,19 +470,24 @@ impl Session {
     fn switch(&mut self, engine: &Engine, spoken: &str) -> ToolOutcome {
         let alias = Self::resolve(engine, spoken)?;
         self.layout = Layout::Single(alias.clone());
+        self.dirty = true;
         self.models_block = None;
         Ok(format!("Rozmowę prowadzi teraz {}. Dotychczasowa rozmowa zostaje.", Self::model_label(engine, &alias)))
     }
 
+    /// Zaczyna pustą rozmowę. Dotychczasowa zostaje w dzienniku pod swoim numerem.
     fn new_conversation(&mut self, engine: &Engine, spoken: Option<&str>) -> ToolOutcome {
         let alias = match spoken {
             Some(spoken) => Self::resolve(engine, spoken)?,
             None => self.layout.members()[0].to_string(),
         };
+        self.save(engine);
+        let previous = self.id.take().map(|id| format!(" Poprzednia jest zapisana jako #{id}.")).unwrap_or_default();
         self.layout = Layout::Single(alias.clone());
         self.transcript.clear();
+        self.dirty = false;
         self.models_block = None;
-        Ok(format!("Nowa rozmowa z {}.", Self::model_label(engine, &alias)))
+        Ok(format!("Nowa rozmowa z {}.{previous}", Self::model_label(engine, &alias)))
     }
 
     fn alias(&mut self, engine: &mut Engine, spoken: &str, nickname: &str) -> ToolOutcome {
@@ -414,6 +512,7 @@ impl Session {
             return Err(format!("Oba okna miałyby ten sam model ({left})."));
         }
         self.layout = Layout::Split { left, right, linked };
+        self.dirty = true;
         self.models_block = None;
         let note = if linked { " Modele rozmawiają ze sobą po każdej wiadomości użytkownika." } else { "" };
         Ok(format!("Okno podzielone: {}.{note}", self.layout.describe()))
@@ -431,6 +530,7 @@ impl Session {
             return Err("Grupa potrzebuje co najmniej dwóch różnych modeli.".into());
         }
         self.layout = Layout::Group(aliases);
+        self.dirty = true;
         self.models_block = None;
         Ok(format!("Utworzono: {}.", self.layout.describe()))
     }
@@ -438,6 +538,7 @@ impl Session {
     fn single(&mut self, engine: &Engine) -> String {
         let first = self.layout.members()[0].to_string();
         self.layout = Layout::Single(first.clone());
+        self.dirty = true;
         self.models_block = None;
         format!("Rozmawiasz z: {}.", Self::model_label(engine, &first))
     }
@@ -507,6 +608,53 @@ impl Session {
         Ok(format!("Przekazano do \"{name}\" ({}).", target.destination()))
     }
 
+    /// `/memory`: stan, ustawienia modelu pamięci albo szukanie.
+    async fn memory_command(&mut self, engine: &mut Engine, sink: &mut dyn SessionSink, words: &[&str], rest: &str) -> ToolOutcome {
+        let flag = |on: bool| if on { "włączone" } else { "wyłączone" };
+        match words {
+            [] => {
+                let memory = &engine.config().memory;
+                let status = self.plugins.active().find(|m| m.name() == "memory").map(|m| m.status(engine));
+                Ok(format!(
+                    "Pamięć: {}. Dobieranie kontekstu przez model pamięci: {}, automatyczny zapis po turze: {}.\n\
+                     /memory <pytanie> szuka · /memory model <nazwa> · /memory auto on|off · /memory scout on|off",
+                    status.unwrap_or_else(|| "wtyczka wyłączona (/plugins enable memory)".into()),
+                    flag(memory.scout),
+                    flag(memory.auto_extract)
+                ))
+            }
+            ["model", name] => {
+                let alias = Self::resolve(engine, name)?;
+                engine.set_memory_model(&alias).map_err(|e| e.to_string())?;
+                self.models_block = None;
+                Ok(format!("Model pamięci: {}. Zapisano w config.toml.", Self::model_label(engine, &alias)))
+            }
+            [key @ ("auto" | "scout"), state] => {
+                let on = on_off(state).ok_or("Podaj on albo off.")?;
+                let (setting, what) = if *key == "auto" { ("auto_extract", "Automatyczny zapis po turze") } else { ("scout", "Dobieranie kontekstu przez model pamięci") };
+                engine.set_memory_flag(setting, on).map_err(|e| e.to_string())?;
+                Ok(format!("{what}: {}. Zapisano w config.toml.", flag(on)))
+            }
+            _ => {
+                let args = json!({"query": rest});
+                self.module_call(engine, sink, "memory_search", &args)
+                    .await
+                    .unwrap_or_else(|| Err("Wtyczka pamięci jest wyłączona (/plugins enable memory).".into()))
+            }
+        }
+    }
+
+    /// `/plugins`: lista, przeładowanie, włączanie i wyłączanie. Wpisanie komendy jest zgodą użytkownika.
+    fn plugins_command(&mut self, words: &[&str]) -> ToolOutcome {
+        match words {
+            [] | ["list" | "lista"] => Ok(self.plugins.list()),
+            ["reload" | "przeladuj"] => Ok(self.plugins.reload()),
+            ["enable" | "wlacz", name] => self.plugins.set_enabled(name, true),
+            ["disable" | "wylacz", name] => self.plugins.set_enabled(name, false),
+            _ => Err("Składnia: /plugins, /plugins reload, /plugins enable <nazwa>, /plugins disable <nazwa>.".into()),
+        }
+    }
+
     // ---- Narzędzia ----
 
     fn core_tools() -> Vec<ToolDefinition> {
@@ -537,7 +685,7 @@ impl Session {
             ),
             tool(
                 "window_new",
-                "Kasuje bieżącą rozmowę i zaczyna pustą. Tylko gdy użytkownik wprost prosi o nową albo czystą rozmowę. \
+                "Zamyka bieżącą rozmowę i zaczyna pustą. Tylko gdy użytkownik wprost prosi o nową albo czystą rozmowę. \
                  Do zwykłej zmiany modelu służy models_switch, które rozmowę zachowuje.",
                 json!({"model": model}),
                 &[],
@@ -555,7 +703,19 @@ impl Session {
                 &["models"],
             ),
             tool("window_single", "Wraca do jednego rozmówcy w jednym oknie.", json!({}), &[]),
-            tool("modules_list", "Pokazuje wpięte moduły i ich stan.", json!({}), &[]),
+            tool("plugins_list", "Pokazuje Twoje wtyczki: włączone, wyłączone i ich narzędzia.", json!({}), &[]),
+            tool(
+                "plugins_reload",
+                "Ponownie wczytuje katalog wtyczek, bez restartu. Użyj po dodaniu albo zmianie wtyczki.",
+                json!({}),
+                &[],
+            ),
+            tool(
+                "plugins_toggle",
+                "Włącza albo wyłącza wtyczkę. Włączenie wtyczki zewnętrznej wymaga zgody użytkownika.",
+                json!({"name": {"type": "string", "description": "Nazwa wtyczki"}, "enabled": {"type": "boolean"}}),
+                &["name", "enabled"],
+            ),
             tool(
                 "comes_manual",
                 "Zwraca Twoją własną dokumentację: co umiesz, komendy, konfiguracja, pliki, ograniczenia. \
@@ -568,14 +728,14 @@ impl Session {
 
     fn tools(&self) -> Vec<ToolDefinition> {
         let mut tools = Self::core_tools();
-        tools.extend(self.modules.iter().flat_map(|m| m.tools()));
+        tools.extend(self.plugins.active().flat_map(|m| m.tools()));
         tools
     }
 
-    /// Woła narzędzie modułu, jeśli któryś je ma.
+    /// Woła narzędzie wtyczki, jeśli któraś włączona je ma.
     async fn module_call(&self, engine: &mut Engine, sink: &mut dyn SessionSink, name: &str, args: &Value) -> Option<ToolOutcome> {
-        let module = self.modules.iter().find(|m| m.tools().iter().any(|t| t.name == name))?;
-        Some(module.call(engine, sink, name, args).await)
+        let module = self.plugins.owner_of(name)?;
+        Some(module.call(engine, sink, &self.ctx(), name, args).await)
     }
 
     async fn run_tool(&mut self, engine: &mut Engine, sink: &mut dyn SessionSink, call: &ToolCall) -> ToolOutcome {
@@ -595,7 +755,19 @@ impl Session {
                 self.group(engine, &names)
             }
             "window_single" => Ok(self.single(engine)),
-            "modules_list" => Ok(format!("Wpięte moduły: {}.", self.modules(engine).join(", "))),
+            "plugins_list" => Ok(self.plugins.list()),
+            "plugins_reload" => Ok(self.plugins.reload()),
+            "plugins_toggle" => {
+                let name = required(args, "name")?;
+                let on = args["enabled"].as_bool().ok_or("brak argumentu \"enabled\" (true albo false)")?;
+                // Wtyczka zewnętrzna to kod uruchamiany z uprawnieniami użytkownika, więc model sam jej nie włączy.
+                if let Some(question) = self.plugins.approval_question(name).filter(|_| on) {
+                    if !sink.confirm(&question).await {
+                        return Err("Użytkownik nie zgodził się na włączenie tej wtyczki.".into());
+                    }
+                }
+                self.plugins.set_enabled(name, on)
+            }
             "comes_manual" => Ok(MANUAL.to_string()),
             other => match self.module_call(engine, sink, other, args).await {
                 Some(outcome) => outcome,
@@ -606,9 +778,55 @@ impl Session {
 
     // ---- Rozmowa ----
 
-    fn push_user(&mut self, engine: &Engine, text: String, only_for: Option<String>) {
+    fn push_user(&mut self, engine: &Engine, text: String, only_for: Option<String>, to: Option<String>) {
         let author = engine.config().user.name.clone();
-        self.transcript.push(Utterance { author, text, by_user: true, only_for, tool_log: false });
+        self.push(Utterance { author, text, by_user: true, only_for, to, ..Default::default() });
+        // Pytanie trafia do dziennika od razu, żeby przetrwało przerwanie odpowiedzi.
+        self.save(engine);
+    }
+
+    /// Jedna tura: rozmowa, zapis, a potem praca wtyczek nad tym, co padło (np. zapis faktów przez pamięć).
+    async fn turn(&mut self, engine: &mut Engine, text: Option<String>, target: Option<String>, sink: &mut dyn SessionSink) {
+        let start = self.transcript.len();
+        self.converse(engine, text, target, sink).await;
+        self.save(engine);
+        let ctx = self.ctx();
+        // `/new` wywołane przez model w trakcie tury skraca rozmowę; wtedy nie ma czego podsumowywać.
+        let fresh = self.transcript.get(start..).unwrap_or_default();
+        let exchange = Exchange {
+            said: fresh.iter().filter(|u| !u.tool_log).map(|u| Said { author: &u.author, text: &u.text, by_user: u.by_user }).collect(),
+            tools: fresh.iter().filter(|u| u.tool_log).flat_map(|u| u.text.lines()).collect(),
+        };
+        for module in self.plugins.active() {
+            module.after_turn(engine, &ctx, &exchange, sink).await;
+        }
+    }
+
+    /// Ponawia ostatnią wiadomość użytkownika: usuwa ją i wszystko po niej, a potem wysyła jeszcze raz.
+    async fn retry(&mut self, engine: &mut Engine, sink: &mut dyn SessionSink) {
+        let Some(index) = self.transcript.iter().rposition(|u| u.by_user) else {
+            return sink.event(Event::Error { author: None, message: "Nie ma wiadomości do ponowienia.".into() });
+        };
+        let question = self.transcript[index].clone();
+        self.transcript.truncate(index);
+        self.dirty = true;
+        // Adresat mógł w międzyczasie zniknąć z rozmowy.
+        let members = self.layout.members();
+        let target = question.to.or(question.only_for).filter(|t| members.contains(&t.as_str()));
+        sink.event(Event::Retry { text: question.text.clone() });
+        self.turn(engine, Some(question.text), target, sink).await;
+    }
+
+    /// To, co włączone wtyczki dobrały do wypowiedzi użytkownika. Liczone raz na turę, dla wszystkich modeli.
+    async fn briefing(&self, engine: &Engine, query: &str, sink: &mut dyn SessionSink) -> String {
+        let ctx = self.ctx();
+        let mut parts = Vec::new();
+        for module in self.plugins.active() {
+            if let Some(part) = module.briefing(engine, &ctx, query, sink).await {
+                parts.push(part);
+            }
+        }
+        parts.join("\n\n")
     }
 
     /// Rozdaje wypowiedź modelom zgodnie z układem. `text == None` to kolejna runda rozmowy modeli.
@@ -618,29 +836,30 @@ impl Session {
             Some(text) => text.clone(),
             None => self.transcript.iter().rev().find(|u| u.by_user).map(|u| u.text.clone()).unwrap_or_default(),
         };
-        match self.layout.clone() {
+        let layout = self.layout.clone();
+        if text.is_some() {
+            // W podzielonym oknie bez połączenia zaadresowaną wypowiedź widzi tylko jej adresat.
+            let only_for = target.clone().filter(|_| matches!(layout, Layout::Split { linked: false, .. }));
+            self.push_user(engine, query.clone(), only_for, target.clone());
+        }
+        let brief = self.briefing(engine, &query, sink).await;
+        match layout {
             Layout::Single(model) => {
-                self.push_user(engine, query.clone(), None);
-                self.speak(engine, &model, false, &query, sink).await;
+                self.speak(engine, &model, false, &brief, sink).await;
             }
             Layout::Group(members) => {
-                self.push_user(engine, query.clone(), None);
                 for member in members.iter().filter(|m| target.as_ref().is_none_or(|t| t == *m)) {
-                    self.speak(engine, member, false, &query, sink).await;
+                    self.speak(engine, member, false, &brief, sink).await;
                 }
             }
             Layout::Split { left, right, linked: false } => {
-                self.push_user(engine, query.clone(), target.clone());
                 for member in [&left, &right].into_iter().filter(|m| target.as_ref().is_none_or(|t| t == *m)) {
-                    self.speak(engine, member, true, &query, sink).await;
+                    self.speak(engine, member, true, &brief, sink).await;
                 }
             }
             Layout::Split { left, right, linked: true } => {
-                if text.is_some() {
-                    self.push_user(engine, query.clone(), None);
-                }
                 if let Some(target) = target {
-                    self.speak(engine, &target, false, &query, sink).await;
+                    self.speak(engine, &target, false, &brief, sink).await;
                     return;
                 }
                 let turns = engine.config().session.ai_turns;
@@ -650,7 +869,7 @@ impl Session {
                         return sink.event(Event::Paused);
                     }
                     let speaker = if turn % 2 == 0 { &left } else { &right };
-                    if !self.speak(engine, speaker, false, &query, sink).await {
+                    if !self.speak(engine, speaker, false, &brief, sink).await {
                         return;
                     }
                 }
@@ -658,16 +877,16 @@ impl Session {
         }
     }
 
-    /// Wiadomość systemowa: tożsamość, stan modeli, instrukcje modułów. Ta część jest stała w rozmowie;
-    /// na końcu dochodzi to, co moduły dobrały do bieżącej wypowiedzi.
-    async fn system_for(&mut self, engine: &Engine, alias: &str, query: &str, preamble: Option<String>) -> String {
+    /// Wiadomość systemowa: tożsamość, stan modeli, instrukcje wtyczek. Ta część jest stała w rozmowie;
+    /// na końcu dochodzi bieżący czas i to, co wtyczki dobrały do ostatniej wypowiedzi.
+    async fn system_for(&mut self, engine: &Engine, alias: &str, brief: &str, preamble: Option<String>) -> String {
         let config = engine.config();
         let user = if config.user.name.trim().is_empty() { "użytkownik" } else { config.user.name.trim() };
         let mut system = format!(
             "Jesteś COMES: osobisty system AI, który działa na komputerze użytkownika ({user}) i jest jego towarzyszem w pracy. \
              Nie jesteś zewnętrznym projektem ani plikami na dysku. Gdy użytkownik mówi „COMES”, „ty”, „twoje modele” \
              albo „twoje ustawienia”, mówi o Tobie.\n\
-             Sam zarządzasz swoimi modelami, konfiguracją, kluczami API, oknami rozmowy i modułami. Robisz to narzędziami. \
+             Sam zarządzasz swoimi modelami, konfiguracją, kluczami API, oknami rozmowy i wtyczkami. Robisz to narzędziami. \
              Gdy użytkownik o coś z tego prosi, użyj narzędzia, zamiast opisywać, co mógłby zrobić sam, i nie odsyłaj go \
              do ręcznej edycji plików. Mów o sobie w pierwszej osobie.\n\
              Klucza API nigdy nie przyjmuj w rozmowie i nie proś o wklejenie go tutaj. Wywołaj models_configure: \
@@ -689,24 +908,27 @@ impl Session {
             self.models_list(engine).await,
             self.layout.describe()
         ));
-        for module in &self.modules {
-            system.push_str(&format!("\n\nModuł {} ({}): {}", module.name(), module.status(engine), module.instructions()));
+        for module in self.plugins.active() {
+            let status = match module.status(engine) {
+                status if status.is_empty() => String::new(),
+                status => format!(" ({status})"),
+            };
+            system.push_str(&format!("\n\nWtyczka {}{status}: {}", module.name(), module.instructions()));
         }
         if let Some(preamble) = preamble {
             system.push_str(&format!("\n\n{preamble}"));
         }
-        for module in &self.modules {
-            if let Some(briefing) = module.briefing(engine, query) {
-                system.push_str(&format!("\n\n{briefing}"));
-            }
+        system.push_str(&format!("\n\nTeraz jest {}.", clock::today(clock::now())));
+        if !brief.is_empty() {
+            system.push_str(&format!("\n\n{brief}"));
         }
         system
     }
 
     /// Jedna odpowiedź modelu, razem z pętlą narzędzi. Zwraca `false`, gdy model zawiódł.
-    async fn speak(&mut self, engine: &mut Engine, alias: &str, private: bool, query: &str, sink: &mut dyn SessionSink) -> bool {
+    async fn speak(&mut self, engine: &mut Engine, alias: &str, private: bool, brief: &str, sink: &mut dyn SessionSink) -> bool {
         let (history, user, preamble) = self.view_for(engine, alias);
-        let system = self.system_for(engine, alias, query, preamble).await;
+        let system = self.system_for(engine, alias, brief, preamble).await;
         let tools = self.tools();
         sink.event(Event::Speaking { author: alias.to_string() });
         let start = Instant::now();
@@ -747,7 +969,7 @@ impl Session {
             let (response, cloud) = match outcome {
                 Ok(done) => done,
                 Err(e) => {
-                    sink.event(Event::Error { author: Some(alias.to_string()), message: e.to_string() });
+                    sink.event(Event::Error { author: Some(alias.to_string()), message: format!("{e}. /retry ponawia wiadomość.") });
                     return false;
                 }
             };
@@ -758,15 +980,15 @@ impl Session {
                 let text = if response.text.trim().is_empty() { "(model nie dodał komentarza)".to_string() } else { response.text };
                 let only_for = private.then(|| alias.to_string());
                 if !tool_log.is_empty() {
-                    self.transcript.push(Utterance {
+                    self.push(Utterance {
                         author: alias.to_string(),
                         text: tool_log.join("\n"),
-                        by_user: false,
                         only_for: only_for.clone(),
                         tool_log: true,
+                        ..Default::default()
                     });
                 }
-                self.transcript.push(Utterance { author: alias.to_string(), text: text.clone(), by_user: false, only_for, tool_log: false });
+                self.push(Utterance { author: alias.to_string(), text: text.clone(), only_for, ..Default::default() });
                 sink.event(Event::Reply { author: alias.to_string(), text, model: response.model, cloud, input_tokens, output_tokens, elapsed: start.elapsed() });
                 return true;
             }
@@ -782,7 +1004,7 @@ impl Session {
                 // Wynik dokumentacji jest długi i zawsze do odtworzenia, więc nie trafia do zapisu.
                 if call.name != "comes_manual" {
                     let short: String = content.chars().take(TOOL_LOG_CHARS).collect();
-                    tool_log.push(format!("{}({}) -> {short}", call.name, call.arguments));
+                    tool_log.push(format!("{}({}) -> {}", call.name, call.arguments, short.replace('\n', " ")));
                 }
                 results.push(ToolResult { id: call.id.clone(), name: call.name.clone(), content, is_error });
             }
@@ -846,403 +1068,4 @@ impl Session {
 }
 
 #[cfg(test)]
-mod tests {
-    use std::collections::VecDeque;
-    use std::sync::{Arc, Mutex};
-
-    use comes_graph::Space;
-    use comes_llm::{ChatResponse, LlmProvider};
-
-    use super::*;
-
-    #[derive(Default)]
-    struct Script {
-        seen: Vec<(String, ChatRequest)>,
-        /// Zaplanowane odpowiedzi; gdy ich zabraknie, model odpowiada „<alias>#<numer>”.
-        replies: VecDeque<ChatResponse>,
-    }
-
-    struct Fake {
-        alias: String,
-        script: Arc<Mutex<Script>>,
-    }
-
-    #[async_trait]
-    impl LlmProvider for Fake {
-        async fn complete(&self, request: &ChatRequest) -> comes_llm::Result<ChatResponse> {
-            let mut script = self.script.lock().unwrap();
-            script.seen.push((self.alias.clone(), request.clone()));
-            Ok(script.replies.pop_front().unwrap_or_else(|| ChatResponse {
-                text: format!("{}#{}", self.alias, script.seen.iter().filter(|(a, r)| *a == self.alias && r.followup.is_empty()).count()),
-                model: format!("model-{}", self.alias),
-                ..Default::default()
-            }))
-        }
-    }
-
-    /// Interfejs testowy: zbiera zdarzenia i odpowiada na pytania tak, jak mu ustawiono.
-    #[derive(Default)]
-    struct Ui {
-        events: Vec<Event>,
-        confirm: bool,
-        secret: Option<String>,
-        typing: bool,
-        asked: Vec<String>,
-    }
-
-    #[async_trait(?Send)]
-    impl SessionSink for Ui {
-        fn event(&mut self, event: Event) {
-            self.events.push(event);
-        }
-        fn user_is_typing(&self) -> bool {
-            self.typing
-        }
-        async fn confirm(&mut self, question: &str) -> bool {
-            self.asked.push(question.to_string());
-            self.confirm
-        }
-        async fn secret(&mut self, prompt: &str) -> Option<String> {
-            self.asked.push(prompt.to_string());
-            self.secret.clone()
-        }
-    }
-
-    struct Fixture {
-        dir: tempfile::TempDir,
-        engine: Engine,
-        session: Session,
-        script: Arc<Mutex<Script>>,
-        ui: Ui,
-    }
-
-    fn fixture() -> Fixture {
-        let dir = tempfile::tempdir().unwrap();
-        let mut engine = Engine::open(dir.path()).unwrap();
-        let script: Arc<Mutex<Script>> = Arc::default();
-        let shared = script.clone();
-        engine.set_provider_factory(Box::new(move |alias, _| Ok(Box::new(Fake { alias: alias.into(), script: shared.clone() }))));
-        let session = Session::new(&engine);
-        Fixture { dir, engine, session, script, ui: Ui::default() }
-    }
-
-    fn call(name: &str, arguments: Value) -> ChatResponse {
-        ChatResponse { tool_calls: vec![ToolCall { id: format!("id-{name}"), name: name.into(), arguments }], ..Default::default() }
-    }
-
-    impl Fixture {
-        async fn say(&mut self, line: &str) -> Vec<Event> {
-            self.ui.events.clear();
-            self.session.handle(&mut self.engine, line, &mut self.ui).await;
-            self.ui.events.clone()
-        }
-        fn plan(&self, reply: ChatResponse) {
-            self.script.lock().unwrap().replies.push_back(reply);
-        }
-        fn last_request(&self) -> ChatRequest {
-            self.script.lock().unwrap().seen.last().unwrap().1.clone()
-        }
-        fn calls(&self) -> usize {
-            self.script.lock().unwrap().seen.len()
-        }
-        fn config_file(&self) -> String {
-            std::fs::read_to_string(self.dir.path().join("config.toml")).unwrap()
-        }
-    }
-
-    fn replies(events: &[Event]) -> Vec<&str> {
-        events.iter().filter_map(|e| if let Event::Reply { text, .. } = e { Some(text.as_str()) } else { None }).collect()
-    }
-
-    fn tools_used(events: &[Event]) -> Vec<&str> {
-        events.iter().filter_map(|e| if let Event::ToolUse { tool, .. } = e { Some(tool.as_str()) } else { None }).collect()
-    }
-
-    #[tokio::test]
-    async fn model_knows_it_is_comes_and_sees_its_models_and_tools() {
-        let mut f = fixture();
-        std::fs::write(f.dir.path().join("identity.md"), "Mów do mnie krótko.").unwrap();
-        assert_eq!(replies(&f.say("jakie mam modele do dyspozycji").await), ["local#1"]);
-        let request = f.last_request();
-        let system = request.system.unwrap();
-        for expected in [
-            "Jesteś COMES",
-            "Mów do mnie krótko.",
-            "- local: qwen3.8 (ollama, lokalnie)",
-            "- claude: claude-opus-5-5 (anthropic, chmura), brak klucza API (ANTHROPIC_API_KEY)",
-            "odpowiadasz jako \"local\"",
-            "Moduł memory",
-            "memory_save",
-        ] {
-            assert!(system.contains(expected), "brak „{expected}” w:\n{system}");
-        }
-        let names: Vec<&str> = request.tools.iter().map(|t| t.name.as_str()).collect();
-        for tool in ["models_list", "models_switch", "models_configure", "window_split", "memory_search", "memory_forget"] {
-            assert!(names.contains(&tool), "{names:?}");
-        }
-    }
-
-    #[tokio::test]
-    async fn tool_calls_run_in_a_loop_until_the_model_answers() {
-        let mut f = fixture();
-        f.plan(call("models_list", json!({})));
-        f.plan(call("memory_save", json!({"subject": "Adrian", "relation": "studies_at", "object": "WAT"})));
-        f.plan(ChatResponse { text: "Masz dwa modele.".into(), model: "m".into(), ..Default::default() });
-        let events = f.say("jakie mam modele? i zapamiętaj, że studiuję na WAT").await;
-        assert_eq!(tools_used(&events), ["models_list", "memory_save"]);
-        assert_eq!(replies(&events), ["Masz dwa modele."]);
-        assert_eq!(f.calls(), 3);
-
-        // Model dostaje z powrotem własne wywołania i ich wyniki.
-        let followup = f.last_request().followup;
-        assert_eq!(followup.len(), 4);
-        assert!(followup[1].tool_results[0].content.contains("- local: qwen3.8"));
-        assert_eq!(followup[3].tool_results[0].content, "Zapisano: Adrian -[studies_at]-> WAT");
-        assert!(f.engine.graph().find_node(Space::Project, "WAT").unwrap().is_some());
-
-        // Nieznane narzędzie i złe argumenty wracają do modelu jako błąd, a nie przerywają tury.
-        f.plan(call("nie_ma_takiego", json!({})));
-        f.plan(call("models_switch", json!({})));
-        assert_eq!(replies(&f.say("coś").await).len(), 1);
-        let followup = f.last_request().followup;
-        assert!(followup[1].tool_results[0].is_error && followup[3].tool_results[0].content.contains("brak argumentu"));
-    }
-
-    #[tokio::test]
-    async fn conversation_survives_restart_and_tool_results_reach_the_next_model() {
-        let mut f = fixture();
-        f.plan(call("models_list", json!({})));
-        f.plan(ChatResponse { text: "Masz dwa modele.".into(), ..Default::default() });
-        f.say("jakie mam modele?").await;
-        f.say("/model claude").await;
-        f.say("co ustaliliśmy?").await;
-        let seen = f.last_request().user;
-        assert!(seen.contains("models_list({}) -> - claude: claude-opus-5-5"), "nowy model widzi wyniki narzędzi:\n{seen}");
-        assert!(seen.contains("Masz dwa modele."));
-        assert!(!f.last_request().system.unwrap().contains("inne modele: local, local"), "dziennik narzędzi nie jest uczestnikiem");
-
-        // Nowy proces: pusta rozmowa, a /resume przywraca poprzednią razem z układem.
-        let mut engine = Engine::open(f.dir.path()).unwrap();
-        assert!(Session::has_saved(&engine));
-        let shared = f.script.clone();
-        engine.set_provider_factory(Box::new(move |alias, _| Ok(Box::new(Fake { alias: alias.into(), script: shared.clone() }))));
-        let mut session = Session::new(&engine);
-        let mut ui = Ui::default();
-        session.handle(&mut engine, "/resume", &mut ui).await;
-        let replayed: Vec<&str> =
-            ui.events.iter().filter_map(|e| if let Event::Replayed { text, .. } = e { Some(text.as_str()) } else { None }).collect();
-        assert_eq!(replayed, ["jakie mam modele?", "Masz dwa modele.", "co ustaliliśmy?", "claude#1"]);
-        assert_eq!(session.layout(), &Layout::Single("claude".into()));
-        session.handle(&mut engine, "i co dalej?", &mut ui).await;
-        assert!(f.last_request().history.iter().any(|m| m.content.contains("jakie mam modele?")));
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(f.dir.path().join("session.json")).unwrap().permissions().mode();
-            assert_eq!(mode & 0o777, 0o600);
-        }
-    }
-
-    #[tokio::test]
-    async fn streamed_pieces_arrive_before_the_reply_and_manual_is_available() {
-        struct Streaming;
-        #[async_trait]
-        impl LlmProvider for Streaming {
-            async fn complete(&self, _: &ChatRequest) -> comes_llm::Result<ChatResponse> {
-                unreachable!("sesja zawsze woła wersję strumieniową")
-            }
-            async fn complete_stream(&self, request: &ChatRequest, text: comes_llm::TextSink) -> comes_llm::Result<ChatResponse> {
-                if request.followup.is_empty() && request.user.contains("dokumentac") {
-                    return Ok(call("comes_manual", json!({})));
-                }
-                for piece in ["Cze", "ść"] {
-                    let _ = text.send(piece.to_string());
-                }
-                let manual = request.followup.last().map(|m| m.tool_results[0].content.clone()).unwrap_or_default();
-                Ok(ChatResponse { text: format!("Cześć{}", if manual.contains("# COMES") { " z dokumentacją" } else { "" }), ..Default::default() })
-            }
-        }
-        let mut f = fixture();
-        f.engine.set_provider_factory(Box::new(|_, _| Ok(Box::new(Streaming))));
-        let events = f.say("hej").await;
-        let kinds: Vec<String> = events
-            .iter()
-            .map(|e| match e {
-                Event::Delta { text, .. } => format!("delta:{text}"),
-                Event::Reply { text, .. } => format!("reply:{text}"),
-                Event::Speaking { .. } => "speaking".into(),
-                other => format!("{other:?}"),
-            })
-            .collect();
-        assert_eq!(kinds, ["speaking", "delta:Cze", "delta:ść", "reply:Cześć"]);
-        assert_eq!(replies(&f.say("pokaż swoją dokumentację").await), ["Cześć z dokumentacją"]);
-    }
-
-    #[tokio::test]
-    async fn runaway_tool_loop_is_cut_off() {
-        let mut f = fixture();
-        for _ in 0..MAX_TOOL_ROUNDS {
-            f.plan(call("modules_list", json!({})));
-        }
-        let events = f.say("zapętl się").await;
-        assert_eq!(tools_used(&events).len(), MAX_TOOL_ROUNDS);
-        assert_eq!(replies(&events).len(), 1);
-        assert!(f.last_request().tools.is_empty(), "w ostatniej rundzie model nie dostaje narzędzi");
-    }
-
-    #[tokio::test]
-    async fn switching_keeps_the_conversation_and_new_clears_it() {
-        let mut f = fixture();
-        f.say("Pierwsze pytanie").await;
-        f.plan(call("models_switch", json!({"model": "claude"})));
-        f.say("przełącz mnie na claude").await;
-        assert_eq!(f.session.layout(), &Layout::Single("claude".into()));
-
-        f.say("Drugie pytanie").await;
-        let request = f.last_request();
-        assert_eq!(f.script.lock().unwrap().seen.last().unwrap().0, "claude");
-        assert!(request.user.contains("Pierwsze pytanie") && request.user.contains("local#1"), "nowy model widzi wcześniejszą rozmowę");
-        assert!(request.user.ends_with("<message from=\"Adrian\">Drugie pytanie</message>"));
-
-        assert!(matches!(&f.say("/new local").await[..], [Event::Notice(_)]));
-        f.say("Trzecie pytanie").await;
-        let request = f.last_request();
-        assert!(request.history.is_empty() && request.user == "Trzecie pytanie");
-        assert!(matches!(&f.say("/model gpt").await[..], [Event::Error { message, .. }] if message.contains("claude, local")));
-    }
-
-    #[tokio::test]
-    async fn api_key_goes_through_the_masked_field_and_never_through_the_model() {
-        let mut f = fixture();
-        f.ui.confirm = true;
-        f.ui.secret = Some("sekret-123".into());
-        f.plan(call("models_configure", json!({"target": "gemini", "model": "gemini-4-argon"})));
-        let events = f.say("can you set api key for gemini?").await;
-        assert_eq!(tools_used(&events), ["models_configure"]);
-        assert!(f.ui.asked[0].contains("model chmurowy gemini-4-argon"), "{:?}", f.ui.asked);
-        assert!(f.ui.asked[1].contains("GEMINI_API_KEY"));
-
-        assert!(f.config_file().contains("\n[models.gemini]"));
-        assert!(!f.config_file().contains("sekret-123"), "klucz nie trafia do config.toml");
-        let env = f.dir.path().join(".env");
-        assert_eq!(std::fs::read_to_string(&env).unwrap(), "GEMINI_API_KEY=sekret-123\n");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            assert_eq!(std::fs::metadata(&env).unwrap().permissions().mode() & 0o777, 0o600);
-        }
-        assert_eq!(f.engine.key_status("gemini").unwrap(), Some(("GEMINI_API_KEY".into(), true)));
-
-        // Model widzi tylko wynik, nigdy klucz. To samo dotyczy dziennika wysyłek.
-        let seen = format!("{:?}", f.script.lock().unwrap().seen);
-        assert!(!seen.contains("sekret-123"));
-        let log = std::fs::read_to_string(f.dir.path().join("outbound.log")).unwrap_or_default();
-        assert!(!log.contains("sekret-123"));
-
-        // Klucz jest używany po ponownym otwarciu katalogu danych.
-        let reopened = Engine::open(f.dir.path()).unwrap();
-        assert_eq!(reopened.key_status("gemini").unwrap(), Some(("GEMINI_API_KEY".into(), true)));
-    }
-
-    #[tokio::test]
-    async fn cloud_model_and_forgetting_need_the_users_yes() {
-        let mut f = fixture();
-        f.plan(call("models_configure", json!({"target": "gemini", "model": "gemini-4-argon"})));
-        f.say("dodaj gemini").await;
-        assert!(!f.config_file().contains("\n[models.gemini]"), "bez zgody nic się nie zmienia");
-        assert!(f.last_request().followup[1].tool_results[0].is_error);
-
-        f.engine.remember(&crate::Fact::new("COMES", "uses", "SQLite"), Space::Project).unwrap();
-        f.plan(call("memory_forget", json!({"name": "SQLite"})));
-        f.say("zapomnij o SQLite").await;
-        assert!(f.engine.graph().find_node(Space::Project, "SQLite").unwrap().is_some());
-
-        f.ui.confirm = true;
-        f.plan(call("memory_forget", json!({"name": "SQLite"})));
-        f.say("zapomnij o SQLite").await;
-        assert!(f.engine.graph().find_node(Space::Project, "SQLite").unwrap().is_none());
-    }
-
-    #[tokio::test]
-    async fn memory_module_briefs_the_model_and_answers_searches() {
-        let mut f = fixture();
-        f.engine.remember(&crate::Fact::new("Adrian", "builds", "COMES"), Space::Project).unwrap();
-        f.engine.remember(&crate::Fact::new("COMES", "written_in", "Rust"), Space::Project).unwrap();
-        f.plan(call("memory_expand", json!({"name": "COMES"})));
-        f.say("W czym jest napisany COMES?").await;
-        let request = f.last_request();
-        let system = request.system.unwrap();
-        assert!(system.contains("Obszary pamięci: COMES (Entity, powiązań: 2)"), "{system}");
-        assert!(system.contains("COMES (Entity) -[written_in]-> Rust"), "{system}");
-        let expanded = &request.followup[1].tool_results[0].content;
-        assert!(expanded.contains("written_in") && expanded.contains("builds"), "{expanded}");
-
-        let events = f.say("/memory rust").await;
-        assert!(matches!(&events[..], [Event::Notice(n)] if n.contains("Rust") && n.contains("written_in")), "{events:?}");
-        let events = f.say("/memory kubernetes").await;
-        assert!(matches!(&events[..], [Event::Notice(n)] if n.contains("Brak wyników") && n.contains("Obszary pamięci")), "{events:?}");
-    }
-
-    #[tokio::test]
-    async fn commands_manage_models_and_report_mistakes() {
-        let mut f = fixture();
-        assert!(matches!(&f.say("/alias claude borys").await[..], [Event::Notice(n)] if n.contains("borys")));
-        assert!(f.config_file().contains("[models.borys]") && f.config_file().starts_with("# Konfiguracja COMES."));
-        assert!(matches!(&f.say("/default borys").await[..], [Event::Notice(_)]));
-        assert_eq!(Engine::open(f.dir.path()).unwrap().config().default_model, "borys");
-        let listed = f.say("/models").await;
-        assert!(matches!(&listed[..], [Event::Notice(n)] if n.contains("- borys:") && n.contains("[domyślny]")), "{listed:?}");
-        for bad in ["/alias local 2fast", "/alias borys", "/model", "/split local", "/next", "/nieznana", "/key", "/key gpt"] {
-            assert!(matches!(&f.say(bad).await[..], [Event::Error { .. }]), "{bad}");
-        }
-        assert_eq!(f.calls(), 0, "komendy nie wołają modelu");
-        // Bez interfejsu z zamaskowanym polem klucz nie zostaje zapisany.
-        assert!(matches!(&f.say("/key claude").await[..], [Event::Error { message, .. }] if message.contains("ANTHROPIC_API_KEY")));
-        assert!(!f.dir.path().join(".env").exists());
-    }
-
-    #[tokio::test]
-    async fn group_members_answer_in_turn_and_see_who_said_what() {
-        let mut f = fixture();
-        f.say("/alias claude borys").await;
-        assert!(matches!(&f.say("/group borys local").await[..], [Event::Notice(n)] if n.contains("borys + local")));
-        assert_eq!(replies(&f.say("Jak nazwać projekt?").await), ["borys#1", "local#1"]);
-        let second = f.last_request();
-        assert_eq!(
-            second.user,
-            "<message from=\"Adrian\">Jak nazwać projekt?</message>\n<message from=\"borys\">borys#1</message>"
-        );
-        assert!(second.system.unwrap().contains("inne modele: borys"));
-
-        f.say("@borys a krócej?").await;
-        assert_eq!(f.script.lock().unwrap().seen.last().unwrap().0, "borys", "odpowiada tylko zaadresowany");
-        assert!(matches!(&f.say("@gemini hej").await[..], [Event::Error { .. }]));
-    }
-
-    #[tokio::test]
-    async fn linked_split_runs_a_bounded_exchange_and_waits_for_the_user() {
-        let mut f = fixture();
-        f.say("/talk claude").await;
-        assert_eq!(f.session.layout(), &Layout::Split { left: "local".into(), right: "claude".into(), linked: true });
-        // ai_turns = 2: każdy model odpowiada dwa razy i rozmowa staje.
-        assert_eq!(replies(&f.say("Rust czy Zig?").await), ["local#1", "claude#1", "local#2", "claude#2"]);
-        assert_eq!(replies(&f.say("/next").await).len(), 4);
-
-        f.ui.typing = true;
-        let events = f.say("A Go?").await;
-        assert_eq!(replies(&events).len(), 1, "po pierwszej odpowiedzi modele czekają na użytkownika");
-        assert!(matches!(events.last(), Some(Event::Paused)));
-    }
-
-    #[tokio::test]
-    async fn unlinked_split_keeps_the_panes_apart() {
-        let mut f = fixture();
-        f.say("/split claude").await;
-        assert_eq!(replies(&f.say("Co wybrać?").await), ["local#1", "claude#1"]);
-        f.say("A dlaczego?").await;
-        let request = f.last_request();
-        assert_eq!(request.history[1], ChatMessage::assistant("claude#1"));
-        assert!(!request.user.contains("local#") && !request.history[0].content.contains("local#"), "prawe okno nie widzi lewego");
-    }
-}
+mod tests;

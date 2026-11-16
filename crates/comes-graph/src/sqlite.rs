@@ -16,6 +16,8 @@ CREATE TABLE IF NOT EXISTS nodes (
     kind     TEXT NOT NULL,
     name     TEXT NOT NULL,
     name_key TEXT NOT NULL,
+    created_at INTEGER NOT NULL DEFAULT 0,
+    updated_at INTEGER NOT NULL DEFAULT 0,
     UNIQUE (space, name_key)
 );
 CREATE TABLE IF NOT EXISTS node_props (
@@ -29,6 +31,8 @@ CREATE TABLE IF NOT EXISTS edges (
     dst      INTEGER NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
     relation TEXT NOT NULL,
     weight   REAL NOT NULL,
+    created_at INTEGER NOT NULL DEFAULT 0,
+    updated_at INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (src, relation, dst)
 );
 CREATE INDEX IF NOT EXISTS edges_dst ON edges(dst);
@@ -42,6 +46,20 @@ CREATE VIRTUAL TABLE IF NOT EXISTS node_fts USING fts5(
 const FTS_SCORE: f32 = 0.5;
 const FTS_LIMIT: usize = 50;
 
+/// Krawędź w grafie w pamięci.
+#[derive(Clone, Debug)]
+struct Link {
+    relation: String,
+    weight: f32,
+    created_at: i64,
+    updated_at: i64,
+}
+
+/// Bieżący czas w sekundach od epoki Unix.
+pub fn unix_now() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
+}
+
 /// Rodzaj nadawany węzłom, o których nic jeszcze nie wiadomo.
 const GENERIC_KIND: &str = "Entity";
 
@@ -49,10 +67,12 @@ const GENERIC_KIND: &str = "Entity";
 /// Odczyty nie dotykają dysku.
 pub struct SqliteGraph {
     conn: Connection,
-    graph: StableDiGraph<Node, (String, f32)>,
+    graph: StableDiGraph<Node, Link>,
     index: HashMap<NodeId, NodeIndex>,
     /// Indeks pełnotekstowy jest odbudowywany przy pierwszym szukaniu po zmianie grafu.
     fts_stale: std::cell::Cell<bool>,
+    /// Zegar podstawiony w testach.
+    fixed_now: Option<i64>,
 }
 
 impl SqliteGraph {
@@ -69,12 +89,24 @@ impl SqliteGraph {
 
     fn init(conn: Connection) -> Result<Self> {
         conn.pragma_update(None, "foreign_keys", "ON")?;
+        conn.busy_timeout(std::time::Duration::from_secs(2))?;
         conn.execute_batch(SCHEMA)?;
+        // Bazy sprzed znaczników czasu: dokładamy kolumny. Stare wiersze dostają zero, czyli „czas nieznany”.
+        for table in ["nodes", "edges"] {
+            let has_time = conn.prepare(&format!("SELECT 1 FROM pragma_table_info('{table}') WHERE name = 'created_at'"))?.exists([])?;
+            if !has_time {
+                conn.execute_batch(&format!(
+                    "ALTER TABLE {table} ADD COLUMN created_at INTEGER NOT NULL DEFAULT 0;
+                     ALTER TABLE {table} ADD COLUMN updated_at INTEGER NOT NULL DEFAULT 0;"
+                ))?;
+            }
+        }
         let mut this = Self {
             conn,
             graph: StableDiGraph::new(),
             index: HashMap::new(),
             fts_stale: std::cell::Cell::new(true),
+            fixed_now: None,
         };
         this.load()?;
         Ok(this)
@@ -91,26 +123,33 @@ impl SqliteGraph {
             }
         }
         {
-            let mut stmt = self.conn.prepare("SELECT id, space, kind, name FROM nodes")?;
+            let mut stmt = self.conn.prepare("SELECT id, space, kind, name, created_at, updated_at FROM nodes")?;
             let rows = stmt.query_map([], |r| {
-                Ok((r.get::<_, NodeId>(0)?, r.get::<_, String>(1)?, r.get(2)?, r.get(3)?))
+                Ok((r.get::<_, NodeId>(0)?, r.get::<_, String>(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
             })?;
             for row in rows {
-                let (id, space, kind, name): (NodeId, String, String, String) = row?;
+                let (id, space, kind, name, created_at, updated_at): (NodeId, String, String, String, i64, i64) = row?;
                 let space = space.parse::<Space>().map_err(GraphError::Invalid)?;
-                let node = Node { id, space, kind, name, props: props.remove(&id).unwrap_or_default() };
+                let node = Node { id, space, kind, name, props: props.remove(&id).unwrap_or_default(), created_at, updated_at };
                 let ix = self.graph.add_node(node);
                 self.index.insert(id, ix);
             }
         }
-        let mut stmt = self.conn.prepare("SELECT src, dst, relation, weight FROM edges")?;
+        let mut stmt = self.conn.prepare("SELECT src, dst, relation, weight, created_at, updated_at FROM edges")?;
         let rows = stmt.query_map([], |r| {
-            Ok((r.get::<_, NodeId>(0)?, r.get::<_, NodeId>(1)?, r.get::<_, String>(2)?, r.get::<_, f64>(3)?))
+            Ok((
+                r.get::<_, NodeId>(0)?,
+                r.get::<_, NodeId>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, f64>(3)?,
+                r.get::<_, i64>(4)?,
+                r.get::<_, i64>(5)?,
+            ))
         })?;
         for row in rows {
-            let (src, dst, relation, weight) = row?;
+            let (src, dst, relation, weight, created_at, updated_at) = row?;
             if let (Some(&a), Some(&b)) = (self.index.get(&src), self.index.get(&dst)) {
-                self.graph.add_edge(a, b, (relation, weight as f32));
+                self.graph.add_edge(a, b, Link { relation, weight: weight as f32, created_at, updated_at });
             }
         }
         Ok(())
@@ -129,7 +168,7 @@ impl SqliteGraph {
                     .graph
                     .edges_directed(ix, Direction::Outgoing)
                     .chain(self.graph.edges_directed(ix, Direction::Incoming))
-                    .map(|e| e.weight().0.replace('_', " "))
+                    .map(|e| e.weight().relation.replace('_', " "))
                     .collect();
                 relations.sort();
                 relations.dedup();
@@ -164,13 +203,33 @@ impl SqliteGraph {
         self.index.get(&id).copied().ok_or(GraphError::NodeNotFound(id))
     }
 
-    fn edge_at(&self, e: petgraph::stable_graph::EdgeReference<'_, (String, f32)>) -> Edge {
+    fn edge_at(&self, e: petgraph::stable_graph::EdgeReference<'_, Link>) -> Edge {
+        let link = e.weight();
         Edge {
             from: self.graph[e.source()].id,
             to: self.graph[e.target()].id,
-            relation: e.weight().0.clone(),
-            weight: e.weight().1,
+            relation: link.relation.clone(),
+            weight: link.weight,
+            created_at: link.created_at,
+            updated_at: link.updated_at,
         }
+    }
+
+    /// Podstawia zegar (testy). `None` przywraca prawdziwy czas.
+    pub fn set_now(&mut self, now: Option<i64>) {
+        self.fixed_now = now;
+    }
+
+    fn now(&self) -> i64 {
+        self.fixed_now.unwrap_or_else(unix_now)
+    }
+
+    /// Zapisuje, że węzeł właśnie się zmienił.
+    fn touch(&mut self, id: NodeId, now: i64) -> Result<()> {
+        self.conn.execute("UPDATE nodes SET updated_at = ?1 WHERE id = ?2", params![now, id])?;
+        let ix = self.ix(id)?;
+        self.graph[ix].updated_at = now;
+        Ok(())
     }
 }
 
@@ -194,13 +253,15 @@ impl GraphStore for SqliteGraph {
                 self.conn.execute("UPDATE nodes SET kind = ?1 WHERE id = ?2", params![kind, existing.id])?;
                 let ix = self.ix(existing.id)?;
                 self.graph[ix].kind = kind.to_string();
+                self.touch(existing.id, self.now())?;
             }
             return Ok(existing.id);
         }
 
+        let now = self.now();
         self.conn.execute(
-            "INSERT INTO nodes (space, kind, name, name_key) VALUES (?1, ?2, ?3, ?4)",
-            params![space.as_str(), kind, name, name.to_lowercase()],
+            "INSERT INTO nodes (space, kind, name, name_key, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?5)",
+            params![space.as_str(), kind, name, name.to_lowercase(), now],
         )?;
         let id = self.conn.last_insert_rowid();
         let ix = self.graph.add_node(Node {
@@ -209,6 +270,8 @@ impl GraphStore for SqliteGraph {
             kind: kind.to_string(),
             name: name.to_string(),
             props: BTreeMap::new(),
+            created_at: now,
+            updated_at: now,
         });
         self.index.insert(id, ix);
         Ok(id)
@@ -223,7 +286,10 @@ impl GraphStore for SqliteGraph {
              ON CONFLICT (node_id, key) DO UPDATE SET value = excluded.value",
             params![id, key, value],
         )?;
-        self.graph[ix].props.insert(key.to_string(), value.to_string());
+        let changed = self.graph[ix].props.insert(key.to_string(), value.to_string()).as_deref() != Some(value);
+        if changed {
+            self.touch(id, self.now())?;
+        }
         Ok(())
     }
 
@@ -235,21 +301,30 @@ impl GraphStore for SqliteGraph {
             return Err(GraphError::Invalid("waga krawędzi musi być liczbą".into()));
         }
         let weight = weight.clamp(0.0, 1.0);
+        let now = self.now();
         self.conn.execute(
-            "INSERT INTO edges (src, dst, relation, weight) VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT (src, relation, dst) DO UPDATE SET weight = excluded.weight",
-            params![from, to, relation, weight as f64],
+            "INSERT INTO edges (src, dst, relation, weight, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?5)
+             ON CONFLICT (src, relation, dst) DO UPDATE SET weight = excluded.weight, updated_at = excluded.updated_at",
+            params![from, to, relation, weight as f64, now],
         )?;
         let existing = self
             .graph
             .edges_connecting(a, b)
-            .find(|e| e.weight().0 == relation)
+            .find(|e| e.weight().relation == relation)
             .map(|e| e.id());
         match existing {
-            Some(e) => self.graph[e].1 = weight,
-            None => {
-                self.graph.add_edge(a, b, (relation.to_string(), weight));
+            Some(e) => {
+                self.graph[e].weight = weight;
+                self.graph[e].updated_at = now;
             }
+            None => {
+                self.graph.add_edge(a, b, Link { relation: relation.to_string(), weight, created_at: now, updated_at: now });
+            }
+        }
+        // Nowy albo potwierdzony fakt odświeża oba końce: to po nich pamięć poznaje, co było niedawno.
+        self.touch(from, now)?;
+        if to != from {
+            self.touch(to, now)?;
         }
         Ok(())
     }
@@ -463,5 +538,66 @@ mod tests {
         assert!(ids(&g, "warszawa").is_empty() && ids(&g, "studies").is_empty());
         let rust = g.upsert_node(Space::Project, "Tech", "Rust").unwrap();
         assert_eq!(ids(&g, "tech"), [(rust, FTS_SCORE)]);
+    }
+
+    #[test]
+    fn nodes_and_edges_carry_creation_and_change_times() {
+        let mut g = SqliteGraph::in_memory().unwrap();
+        g.set_now(Some(1_000));
+        let adrian = g.upsert_node(Space::User, "User", "Adrian").unwrap();
+        let rust = g.upsert_node(Space::Project, "", "Rust").unwrap();
+        g.set_now(Some(2_000));
+        g.upsert_edge(adrian, "prefers", rust, 1.0).unwrap();
+        let times = |g: &SqliteGraph, id| {
+            let n = g.node(id).unwrap().unwrap();
+            (n.created_at, n.updated_at)
+        };
+        assert_eq!((times(&g, adrian), times(&g, rust)), ((1_000, 2_000), (1_000, 2_000)), "nowy fakt odświeża oba końce");
+        let edge = g.edges().unwrap().remove(0);
+        assert_eq!((edge.created_at, edge.updated_at), (2_000, 2_000));
+
+        g.set_now(Some(3_000));
+        g.upsert_node(Space::User, "User", "Adrian").unwrap();
+        assert_eq!(times(&g, adrian), (1_000, 2_000), "samo odczytanie istniejącego węzła go nie odświeża");
+        g.set_prop(rust, "wersja", "1.99").unwrap();
+        g.upsert_node(Space::Project, "Tech", "Rust").unwrap();
+        g.upsert_edge(adrian, "prefers", rust, 0.5).unwrap();
+        assert_eq!(times(&g, rust), (1_000, 3_000));
+        let edge = g.edges().unwrap().remove(0);
+        assert_eq!((edge.created_at, edge.updated_at, edge.weight), (2_000, 3_000, 0.5));
+    }
+
+    #[test]
+    fn database_from_before_timestamps_is_migrated_without_losing_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("graph.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE nodes (id INTEGER PRIMARY KEY, space TEXT NOT NULL, kind TEXT NOT NULL, name TEXT NOT NULL,
+                                     name_key TEXT NOT NULL, UNIQUE (space, name_key));
+                 CREATE TABLE node_props (node_id INTEGER NOT NULL REFERENCES nodes(id) ON DELETE CASCADE, key TEXT NOT NULL,
+                                          value TEXT NOT NULL, PRIMARY KEY (node_id, key));
+                 CREATE TABLE edges (src INTEGER NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
+                                     dst INTEGER NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
+                                     relation TEXT NOT NULL, weight REAL NOT NULL, PRIMARY KEY (src, relation, dst));
+                 INSERT INTO nodes VALUES (1, 'user', 'User', 'Adrian', 'adrian'), (2, 'project', 'Tech', 'Rust', 'rust');
+                 INSERT INTO node_props VALUES (2, 'wersja', '1.99');
+                 INSERT INTO edges VALUES (1, 2, 'prefers', 0.9);",
+            )
+            .unwrap();
+        }
+        for _ in 0..2 {
+            // Drugie otwarcie sprawdza, że migracja nie próbuje dodać kolumn ponownie.
+            let mut g = SqliteGraph::open(&path).unwrap();
+            let rust = g.find_node(Space::Project, "rust").unwrap().unwrap();
+            assert_eq!((rust.props["wersja"].as_str(), rust.created_at), ("1.99", 0), "stare wiersze mają czas nieznany");
+            let edge = g.edges().unwrap().remove(0);
+            assert_eq!((edge.relation.as_str(), edge.weight, edge.updated_at), ("prefers", 0.9, 0));
+            g.set_now(Some(5_000));
+            g.set_prop(rust.id, "wersja", "2.0").unwrap();
+            assert_eq!(g.node(rust.id).unwrap().unwrap().updated_at, 5_000);
+            g.set_prop(rust.id, "wersja", "1.99").unwrap();
+        }
     }
 }

@@ -1,0 +1,193 @@
+<!doctype html>
+<html lang="pl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>COMES · Spacelithium</title>
+<style>
+:root{color-scheme:dark light;--bg:#0f1115;--fg:#e6e8ec;--dim:#8a909c;--panel:#181b22;--line:#333946;--edge:#5b6475;--accent:#7aa2f7}
+@media (prefers-color-scheme:light){:root{--bg:#f7f7f8;--fg:#1b1d21;--dim:#6b7280;--panel:#ffffff;--line:#d5d9e0;--edge:#9aa3b2;--accent:#2f5fd0}}
+html,body{margin:0;height:100%;background:var(--bg);color:var(--fg);font:14px/1.45 system-ui,-apple-system,"Segoe UI",sans-serif;overflow:hidden}
+canvas{display:block;width:100vw;height:100vh;cursor:grab;touch-action:none}
+canvas.drag{cursor:grabbing}
+.panel{position:fixed;background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:10px 12px;box-shadow:0 4px 18px rgba(0,0,0,.18)}
+#bar{top:12px;left:12px;display:flex;gap:8px;align-items:center;flex-wrap:wrap;max-width:calc(100vw - 24px)}
+#bar strong{letter-spacing:.02em}
+#bar input{background:transparent;color:inherit;border:1px solid var(--line);border-radius:6px;padding:5px 8px;font:inherit;width:170px}
+#bar button{background:transparent;color:inherit;border:1px solid var(--line);border-radius:6px;padding:5px 10px;font:inherit;cursor:pointer}
+#bar button:hover,#bar button.on{border-color:var(--accent);color:var(--accent)}
+#count{color:var(--dim)}
+#info{top:12px;right:12px;width:min(320px,calc(100vw - 24px));max-height:calc(100vh - 24px);overflow:auto;display:none}
+#info h2{margin:0 0 2px;font-size:16px}
+#info .meta{color:var(--dim);margin-bottom:8px}
+#info ul{margin:6px 0 0;padding-left:18px}
+#info li{cursor:pointer;margin:2px 0}
+#info li:hover{color:var(--accent)}
+#info .rel{color:var(--dim)}
+#legend{left:12px;bottom:12px;max-width:min(360px,calc(100vw - 24px));display:flex;flex-wrap:wrap;gap:4px 12px;color:var(--dim)}
+#legend span{display:inline-flex;align-items:center;gap:5px;white-space:nowrap}
+#legend i{width:10px;height:10px;border-radius:50%;display:inline-block}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="bar" class="panel"><strong>Spacelithium</strong><input id="q" placeholder="szukaj węzła" autocomplete="off"><button id="mode" title="Przełącz widok 2D i 3D">3D</button><button id="fit" title="Dopasuj do okna">Dopasuj</button><span id="count"></span></div>
+<div id="info" class="panel"></div>
+<div id="legend" class="panel"></div>
+<script>
+const DATA = /*DATA*/;
+const canvas = document.getElementById('c'), ctx = canvas.getContext('2d');
+const css = name => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+const hue = text => { let h = 0; for (const ch of text) h = (h * 31 + ch.codePointAt(0)) % 360; return h; };
+const color = kind => `hsl(${hue(kind)} 62% 58%)`;
+const when = ts => ts ? new Date(ts * 1000).toLocaleString() : '—';
+const esc = text => String(text).replace(/[&<>"]/g, ch => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;'}[ch]));
+
+const nodes = DATA.nodes.map((n, i) => {
+  const a = i * 2.399963, r = 40 + 14 * Math.sqrt(i);
+  return {...n, x: Math.cos(a) * r, y: Math.sin(a) * r, z: (i % 7 - 3) * 25, vx: 0, vy: 0, vz: 0, sx: 0, sy: 0, depth: 0, links: []};
+});
+const byId = new Map(nodes.map(n => [n.id, n]));
+const edges = DATA.edges.map(e => ({...e, a: byId.get(e.source), b: byId.get(e.target)})).filter(e => e.a && e.b);
+for (const e of edges) { e.a.links.push({other: e.b, relation: e.relation, out: true}); e.b.links.push({other: e.a, relation: e.relation, out: false}); }
+
+let three = false, alpha = 1, zoom = 1, panX = 0, panY = 0, rotX = 0.35, rotY = 0.5;
+let selected = null, hovered = null, query = '', dragNode = null, dragging = false, moved = false, lastX = 0, lastY = 0;
+
+function step() {
+  const repel = 2600, spring = 0.02, length = 70, gravity = 0.012;
+  for (let i = 0; i < nodes.length; i++) {
+    const a = nodes[i];
+    for (let j = i + 1; j < nodes.length; j++) {
+      const b = nodes[j];
+      let dx = a.x - b.x, dy = a.y - b.y, dz = three ? a.z - b.z : 0;
+      let d2 = dx * dx + dy * dy + dz * dz;
+      if (d2 < 0.01) { dx = Math.random() - 0.5; dy = Math.random() - 0.5; d2 = 1; }
+      const f = repel / d2 / Math.sqrt(d2) * alpha;
+      a.vx += dx * f; a.vy += dy * f; a.vz += dz * f;
+      b.vx -= dx * f; b.vy -= dy * f; b.vz -= dz * f;
+    }
+  }
+  for (const e of edges) {
+    const dx = e.b.x - e.a.x, dy = e.b.y - e.a.y, dz = three ? e.b.z - e.a.z : 0;
+    const d = Math.sqrt(dx * dx + dy * dy + dz * dz) || 1;
+    const f = (d - length) * spring * alpha * (0.5 + (e.weight ?? 1) / 2) / d;
+    e.a.vx += dx * f; e.a.vy += dy * f; e.a.vz += dz * f;
+    e.b.vx -= dx * f; e.b.vy -= dy * f; e.b.vz -= dz * f;
+  }
+  for (const n of nodes) {
+    n.vx -= n.x * gravity * alpha; n.vy -= n.y * gravity * alpha; n.vz -= (three ? n.z * gravity : n.z * 0.2) * alpha;
+    if (n === dragNode) { n.vx = n.vy = n.vz = 0; continue; }
+    n.vx *= 0.82; n.vy *= 0.82; n.vz *= 0.82;
+    n.x += n.vx; n.y += n.vy; n.z += n.vz;
+  }
+  alpha = Math.max(0, alpha * 0.985 - 0.0004);
+}
+
+function project(n) {
+  let x = n.x, y = n.y, z = three ? n.z : 0, scale = 1;
+  if (three) {
+    const cy = Math.cos(rotY), sy = Math.sin(rotY), cx = Math.cos(rotX), sx = Math.sin(rotX);
+    const x1 = x * cy + z * sy, z1 = -x * sy + z * cy;
+    const y1 = y * cx - z1 * sx, z2 = y * sx + z1 * cx;
+    x = x1; y = y1; z = z2; scale = 700 / (700 + z);
+  }
+  n.depth = z; n.scale = scale * zoom;
+  n.sx = canvas.clientWidth / 2 + panX + x * scale * zoom;
+  n.sy = canvas.clientHeight / 2 + panY + y * scale * zoom;
+}
+
+const radius = n => (4 + 2.2 * Math.sqrt(n.degree || 0)) * Math.max(0.35, n.scale);
+const matches = n => query && n.name.toLowerCase().includes(query);
+
+function draw() {
+  const w = canvas.clientWidth, h = canvas.clientHeight, ratio = window.devicePixelRatio || 1;
+  if (canvas.width !== w * ratio || canvas.height !== h * ratio) { canvas.width = w * ratio; canvas.height = h * ratio; }
+  ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
+  ctx.clearRect(0, 0, w, h);
+  nodes.forEach(project);
+  const focus = selected || hovered;
+  const near = focus ? new Set([focus, ...focus.links.map(l => l.other)]) : null;
+  ctx.lineWidth = 1;
+  for (const e of edges) {
+    const lit = focus && (e.a === focus || e.b === focus);
+    ctx.strokeStyle = lit ? css('--accent') : css('--edge');
+    ctx.globalAlpha = focus ? (lit ? 0.9 : 0.12) : 0.2 + 0.4 * (e.weight ?? 1);
+    ctx.beginPath(); ctx.moveTo(e.a.sx, e.a.sy); ctx.lineTo(e.b.sx, e.b.sy); ctx.stroke();
+    if (lit && zoom > 0.6) {
+      ctx.globalAlpha = 0.9; ctx.fillStyle = css('--dim'); ctx.font = '11px system-ui'; ctx.textAlign = 'center';
+      ctx.fillText(e.relation, (e.a.sx + e.b.sx) / 2, (e.a.sy + e.b.sy) / 2 - 3);
+    }
+  }
+  const order = [...nodes].sort((a, b) => b.depth - a.depth);
+  for (const n of order) {
+    const dim = (near && !near.has(n)) || (query && !matches(n));
+    ctx.globalAlpha = dim ? 0.22 : 1;
+    ctx.fillStyle = color(n.kind);
+    ctx.beginPath(); ctx.arc(n.sx, n.sy, radius(n), 0, 6.2832); ctx.fill();
+    if (n === selected || matches(n)) { ctx.strokeStyle = css('--fg'); ctx.lineWidth = 2; ctx.stroke(); ctx.lineWidth = 1; }
+    const labelled = n === focus || matches(n) || (near && near.has(n)) || (!near && (n.degree >= 3 || n.scale > 1.3 || nodes.length <= 40));
+    if (labelled && !dim) {
+      ctx.fillStyle = css('--fg'); ctx.font = `${n === focus ? 600 : 400} 12px system-ui`; ctx.textAlign = 'center';
+      ctx.fillText(n.name, n.sx, n.sy - radius(n) - 5);
+    }
+  }
+  ctx.globalAlpha = 1;
+}
+
+function frame() { if (alpha > 0.002) step(); draw(); requestAnimationFrame(frame); }
+
+function pick(x, y) {
+  let best = null, bestD = Infinity;
+  for (const n of nodes) { const d = Math.hypot(n.sx - x, n.sy - y) - radius(n); if (d < 6 && d < bestD) { best = n; bestD = d; } }
+  return best;
+}
+
+function show(n) {
+  selected = n;
+  const info = document.getElementById('info');
+  if (!n) { info.style.display = 'none'; return; }
+  const props = Object.entries(n.props || {}).map(([k, v]) => `<div><span class="rel">${esc(k)}:</span> ${esc(v)}</div>`).join('');
+  const links = n.links.map((l, i) => `<li data-i="${i}"><span class="rel">${l.out ? '' : '← '}${esc(l.relation)}${l.out ? ' →' : ''}</span> ${esc(l.other.name)}</li>`).join('');
+  info.innerHTML = `<h2>${esc(n.name)}</h2><div class="meta">${esc(n.kind)} · ${esc(n.space)} · klaster ${n.cluster}<br>utworzono: ${when(n.created_at)}<br>zmiana: ${when(n.updated_at)}</div>${props}<ul>${links}</ul>`;
+  info.style.display = 'block';
+  info.querySelectorAll('li').forEach(li => li.onclick = () => show(n.links[+li.dataset.i].other));
+}
+
+function fit() {
+  nodes.forEach(n => { n.scale = 1; });
+  const span = Math.max(1, ...nodes.map(n => Math.hypot(n.x, n.y, three ? n.z : 0)));
+  zoom = Math.min(canvas.clientWidth, canvas.clientHeight) / (2.4 * span); panX = panY = 0;
+}
+
+canvas.addEventListener('pointerdown', e => {
+  canvas.setPointerCapture(e.pointerId); dragging = true; moved = false; lastX = e.clientX; lastY = e.clientY;
+  dragNode = three ? null : pick(e.clientX, e.clientY); canvas.classList.add('drag');
+});
+canvas.addEventListener('pointermove', e => {
+  if (!dragging) { hovered = pick(e.clientX, e.clientY); canvas.style.cursor = hovered ? 'pointer' : 'grab'; return; }
+  const dx = e.clientX - lastX, dy = e.clientY - lastY; lastX = e.clientX; lastY = e.clientY;
+  if (Math.abs(dx) + Math.abs(dy) > 1) moved = true;
+  if (dragNode) { dragNode.x += dx / zoom; dragNode.y += dy / zoom; alpha = Math.max(alpha, 0.3); }
+  else if (three) { rotY += dx * 0.006; rotX = Math.max(-1.5, Math.min(1.5, rotX + dy * 0.006)); }
+  else { panX += dx; panY += dy; }
+});
+canvas.addEventListener('pointerup', e => {
+  dragging = false; dragNode = null; canvas.classList.remove('drag');
+  if (!moved) show(pick(e.clientX, e.clientY));
+});
+canvas.addEventListener('wheel', e => { e.preventDefault(); zoom = Math.max(0.1, Math.min(8, zoom * Math.exp(-e.deltaY * 0.0015))); }, {passive: false});
+document.getElementById('mode').onclick = e => { three = !three; e.target.classList.toggle('on', three); alpha = 1; };
+document.getElementById('fit').onclick = fit;
+document.getElementById('q').oninput = e => { query = e.target.value.trim().toLowerCase(); };
+document.getElementById('q').onkeydown = e => { if (e.key === 'Enter') { const hit = nodes.find(matches); if (hit) show(hit); } };
+
+document.getElementById('count').textContent = `węzłów: ${nodes.length} · krawędzi: ${edges.length} · ${DATA.generated || ''}`;
+const kinds = new Map(); nodes.forEach(n => kinds.set(n.kind, (kinds.get(n.kind) || 0) + 1));
+document.getElementById('legend').innerHTML = [...kinds].sort((a, b) => b[1] - a[1]).slice(0, 14)
+  .map(([kind, count]) => `<span><i style="background:${color(kind)}"></i>${esc(kind)} ${count}</span>`).join('');
+for (let i = 0; i < 120; i++) step();
+fit(); frame();
+</script>
+</body>
+</html>

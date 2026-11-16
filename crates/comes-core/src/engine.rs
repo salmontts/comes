@@ -2,7 +2,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use comes_graph::{activate_from, render, ActivationParams, GraphStore, NodeId, Space, SqliteGraph, Subgraph};
+use comes_graph::{activate_from, render, ActivationParams, GraphStore, NodeId, SessionLog, Space, SqliteGraph, Subgraph};
 use comes_llm::{ChatRequest, ChatResponse, LlmProvider, ModelConfig};
 
 use comes_system1::{cascade, sanitize, Answer as Verdict, Decider, DeciderError, HttpDecider, Question, RuleDecider};
@@ -106,6 +106,33 @@ pub struct Engine {
     providers: Option<ProviderFactory>,
     /// Klucze API z pliku `.env` w katalogu danych. Nigdy nie trafiają do `config.toml` ani do logów.
     secrets: std::collections::BTreeMap<String, String>,
+    /// Historia rozmów. Leży w tym samym pliku co graf, ale ma własne połączenie.
+    sessions: SessionLog,
+}
+
+/// Ustawia `klucz = wartość` w tekście `config.toml`, zachowując komentarze i resztę pliku.
+/// `section == None` oznacza klucz najwyższego poziomu. Brakująca sekcja jest dopisywana na końcu.
+fn edit_config_text(text: &str, section: Option<&str>, key: &str, value: &str) -> String {
+    let mut lines: Vec<String> = text.lines().map(String::from).collect();
+    let is_header = |line: &str| line.trim_start().starts_with('[');
+    let entry = format!("{key} = {value}");
+    let start = match section {
+        None => 0,
+        Some(section) => match lines.iter().position(|line| line.trim() == format!("[{section}]")) {
+            Some(header) => header + 1,
+            None => {
+                lines.extend([String::new(), format!("[{section}]"), entry]);
+                return lines.join("\n") + "\n";
+            }
+        },
+    };
+    let end = lines[start..].iter().position(|line| is_header(line)).map_or(lines.len(), |offset| start + offset);
+    let holds_key = |line: &String| line.trim_start().strip_prefix(key).is_some_and(|rest| rest.trim_start().starts_with('='));
+    match lines[start..end].iter().position(holds_key) {
+        Some(offset) => lines[start + offset] = entry,
+        None => lines.insert(start, entry),
+    }
+    lines.join("\n") + "\n"
 }
 
 /// Wczytuje linie `NAZWA=wartość`. Puste linie i komentarze są pomijane.
@@ -154,6 +181,8 @@ impl Engine {
         let graph = SqliteGraph::open(home.join("graph.db"))?;
         let mut engine = Self::with_parts(config, Box::new(graph))?;
         engine.home = Some(home.to_path_buf());
+        engine.sessions = SessionLog::open(home.join("graph.db"))?;
+        engine.import_legacy_session(home);
         match std::fs::read_to_string(home.join(".env")) {
             Ok(text) => engine.secrets = parse_env(&text),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -182,12 +211,87 @@ impl Engine {
             system1,
             providers: None,
             secrets: Default::default(),
+            sessions: SessionLog::in_memory()?,
         };
         let name = engine.config.user.name.trim().to_string();
         if !name.is_empty() {
             engine.graph.upsert_node(Space::User, "User", &name)?;
         }
         Ok(engine)
+    }
+
+    /// Rozmowa zapisana przez wcześniejszą wersję w jednym pliku `session.json` trafia do dziennika
+    /// jako zwykła rozmowa. Plik zostaje pod inną nazwą, żeby nie importować go drugi raz.
+    fn import_legacy_session(&self, home: &Path) {
+        let path = home.join("session.json");
+        let Ok(body) = std::fs::read(&path) else { return };
+        let Ok(saved) = serde_json::from_slice::<serde_json::Value>(&body) else { return };
+        let Some(transcript) = saved["transcript"].as_array().filter(|t| !t.is_empty()) else { return };
+        let messages = transcript.iter().filter(|u| u["tool_log"] != true).count();
+        let at = std::fs::metadata(&path)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map_or_else(crate::clock::now, |d| d.as_secs() as i64);
+        let layout = saved["layout"].to_string();
+        let imported = self
+            .sessions
+            .create(at, &layout)
+            .and_then(|id| self.sessions.save(id, at, &layout, &saved["transcript"].to_string(), messages));
+        if imported.is_ok() {
+            let _ = std::fs::rename(&path, home.join("session.json.imported"));
+        }
+    }
+
+    /// Historia rozmów.
+    pub fn sessions(&self) -> &SessionLog {
+        &self.sessions
+    }
+
+    /// Zmienia jeden wpis w `config.toml` i zaczyna używać nowej konfiguracji. Plik jest zapisywany
+    /// dopiero wtedy, gdy nowa treść jest poprawną konfiguracją.
+    fn set_config_value(&mut self, section: Option<&str>, key: &str, value: &str) -> Result<()> {
+        let Some(home) = self.home.clone() else {
+            // Silnik bez plików: ta sama zmiana na konfiguracji w pamięci.
+            let text = toml::to_string(&self.config).map_err(|e| CoreError::Config(e.to_string()))?;
+            self.config = Config::parse(&edit_config_text(&text, section, key, value))?;
+            return Ok(());
+        };
+        let path = home.join("config.toml");
+        let text = edit_config_text(&std::fs::read_to_string(&path)?, section, key, value);
+        let config = Config::parse(&text).map_err(|e| CoreError::Config(format!("{}: {e}", path.display())))?;
+        std::fs::write(&path, text)?;
+        self.config = config;
+        system::sync(self.graph.as_mut(), &self.config, &home)?;
+        Ok(())
+    }
+
+    /// Ustawia model pamięci (`memory.model`) i zapisuje go w `config.toml`.
+    pub fn set_memory_model(&mut self, alias: &str) -> Result<()> {
+        let alias = self.config.model(Some(alias))?.0.to_string();
+        self.set_config_value(Some("memory"), "model", &format!("\"{alias}\""))
+    }
+
+    /// Włącza albo wyłącza jedną z funkcji pamięci: `scout` albo `auto_extract`.
+    pub fn set_memory_flag(&mut self, key: &str, on: bool) -> Result<()> {
+        if !matches!(key, "scout" | "auto_extract") {
+            return Err(CoreError::Config(format!("nieznane ustawienie pamięci: {key}")));
+        }
+        self.set_config_value(Some("memory"), key, if on { "true" } else { "false" })
+    }
+
+    /// Jedno krótkie zapytanie do modelu pamięci, bez narzędzi i bez strumieniowania, z limitem czasu.
+    pub async fn ask_memory_model(&self, system: String, user: String, max_tokens: u32, timeout: std::time::Duration) -> Result<String> {
+        let alias = self.config.memory_model().to_string();
+        let (alias, model, provider) = self.provider(Some(&alias))?;
+        self.log_outbound(serde_json::json!({
+            "alias": alias, "model": model.model, "cloud": model.provider.is_cloud(), "purpose": "memory", "query": user,
+        }))?;
+        let request = ChatRequest { system: Some(system), user, max_tokens, ..Default::default() };
+        match tokio::time::timeout(timeout, provider.complete(&request)).await {
+            Ok(response) => Ok(response?.text),
+            Err(_) => Err(CoreError::Memory(format!("model pamięci \"{alias}\" nie odpowiedział w ciągu {} s", timeout.as_secs()))),
+        }
     }
 
     /// Podmienia sposób tworzenia adapterów modeli (testy, własne adaptery).
@@ -304,34 +408,7 @@ impl Engine {
     /// Ustawia model domyślny i zapisuje go w `config.toml`. Jawna akcja użytkownika (ADR-010).
     pub fn set_default_model(&mut self, alias: &str) -> Result<()> {
         let alias = self.config.model(Some(alias))?.0.to_string();
-        let Some(home) = self.home.clone() else {
-            self.config.default_model = alias;
-            return Ok(());
-        };
-        let path = home.join("config.toml");
-        let text = std::fs::read_to_string(&path)?;
-        let mut replaced = false;
-        let lines: Vec<String> = text
-            .lines()
-            .map(|line| {
-                // Tylko klucz najwyższego poziomu, przed pierwszą sekcją.
-                if !replaced && line.trim_start().starts_with("default_model") && line.contains('=') {
-                    replaced = true;
-                    format!("default_model = \"{alias}\"")
-                } else {
-                    line.to_string()
-                }
-            })
-            .collect();
-        if !replaced {
-            return Err(CoreError::Config(format!("{}: nie znalazłem wpisu default_model", path.display())));
-        }
-        let text = lines.join("\n") + "\n";
-        let config = Config::parse(&text).map_err(|e| CoreError::Config(format!("{}: {e}", path.display())))?;
-        std::fs::write(&path, text)?;
-        self.config = config;
-        system::sync(self.graph.as_mut(), &self.config, &home)?;
-        Ok(())
+        self.set_config_value(None, "default_model", &format!("\"{alias}\""))
     }
 
     /// Czy model o podanym aliasie da się teraz wywołać. Niczego do modelu nie wysyła.
@@ -407,7 +484,17 @@ impl Engine {
 
     /// Wycina z grafu kontekst dla zapytania, w granicach budżetu z konfiguracji.
     pub fn context(&self, query: &str) -> Result<Context> {
-        let mut seeds = self.query_seeds(query)?;
+        self.context_with(query, &[])
+    }
+
+    /// Jak [`context`](Self::context), ale z dodatkowymi węzłami startowymi, np. wskazanymi przez model pamięci.
+    pub fn context_with(&self, query: &str, extra: &[(NodeId, f32)]) -> Result<Context> {
+        let mut seeds = extra.to_vec();
+        for (id, score) in self.query_seeds(query)? {
+            if !seeds.iter().any(|(known, _)| *known == id) {
+                seeds.push((id, score));
+            }
+        }
         seeds.extend(self.user_node()?.map(|id| (id, USER_SEED)));
         let limits = &self.config.context;
         let params = ActivationParams {

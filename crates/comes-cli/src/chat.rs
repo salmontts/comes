@@ -31,6 +31,17 @@ impl SessionSink for Printer {
             Event::Paused => println!("· Rozmowa modeli wstrzymana."),
             // Tryb liniowy wypisuje odpowiedź w całości, więc fragmenty pomija.
             Event::Delta { .. } => {}
+            Event::Status(text) => {
+                if self.interactive {
+                    eprintln!("  … {text}");
+                }
+            }
+            Event::Remembered(facts) => {
+                for fact in facts {
+                    println!("· pamięć zapisała: {fact}");
+                }
+            }
+            Event::Retry { text } => println!("↻ ponawiam: {text}"),
             Event::Replayed { author, text, by_user } => {
                 println!("{} {}", if by_user { "›".to_string() } else { format!("[{author}]") }, text.trim());
             }

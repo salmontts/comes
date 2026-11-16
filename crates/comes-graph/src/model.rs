@@ -54,6 +54,12 @@ pub struct Node {
     pub kind: String,
     pub name: String,
     pub props: BTreeMap<String, String>,
+    /// Czas utworzenia (sekundy od epoki Unix). Zero oznacza nieznany: węzeł sprzed wprowadzenia znaczników.
+    #[serde(default)]
+    pub created_at: i64,
+    /// Czas ostatniej zmiany węzła, jego właściwości albo krawędzi.
+    #[serde(default)]
+    pub updated_at: i64,
 }
 
 /// Krawędź skierowana. Jest unikalna po trójce (from, relation, to).
@@ -64,4 +70,8 @@ pub struct Edge {
     pub relation: String,
     /// Siła powiązania w zakresie 0.0..=1.0.
     pub weight: f32,
+    #[serde(default)]
+    pub created_at: i64,
+    #[serde(default)]
+    pub updated_at: i64,
 }

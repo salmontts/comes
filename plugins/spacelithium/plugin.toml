@@ -1,0 +1,5 @@
+# Wtyczka COMES: eksport i wizualizacja pamięci.
+name = "spacelithium"
+kind = "builtin"
+enabled = true
+description = "Eksport grafu pamięci: notatki Markdown dla Obsidiana oraz JSON z samodzielnym podglądem HTML."

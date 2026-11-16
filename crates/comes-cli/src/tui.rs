@@ -32,7 +32,7 @@ const WHEEL_STEP: usize = 2;
 const PALETTE_ROWS: usize = 8;
 
 /// Komendy pokazywane w palecie po wpisaniu `/`. Druga wartość mówi, czy argumentem jest model.
-const COMMANDS: [(&str, bool, &str); 20] = [
+const COMMANDS: [(&str, bool, &str); 22] = [
     ("/model", true, "zmienia rozmówcę, rozmowa trwa dalej"),
     ("/models", false, "modele i ich stan"),
     ("/new", true, "nowa, pusta rozmowa"),
@@ -46,7 +46,9 @@ const COMMANDS: [(&str, bool, &str); 20] = [
     ("/single", false, "powrót do jednego rozmówcy"),
     ("/memory", false, "szukanie w pamięci"),
     ("/modules", false, "wpięte moduły"),
-    ("/resume", false, "przywraca ostatnią zapisaną rozmowę"),
+    ("/resume", false, "przywraca rozmowę: /resume, /resume list, /resume <numer>"),
+    ("/retry", false, "ponawia ostatnią wiadomość po błędzie albo przerwaniu"),
+    ("/plugins", false, "wtyczki: /plugins, enable|disable <nazwa>, reload"),
     ("/handoff", false, "przekazanie zadania: /handoff <cel> <zadanie>"),
     ("/copy", false, "kopiuje ostatnią odpowiedź do schowka"),
     ("/clear", false, "czyści ekran (rozmowa zostaje)"),
@@ -112,6 +114,19 @@ impl App {
         match event {
             Event::Notice(text) => self.items.push(Item::Notice(text)),
             Event::Speaking { author } => self.speaking = Some((author, Instant::now())),
+            // Praca w tle (pamięć) jest pokazywana tak samo jak oczekiwanie na model.
+            Event::Status(text) => self.speaking = Some((text, Instant::now())),
+            Event::Remembered(facts) => {
+                let lines: Vec<String> = facts.iter().map(|fact| format!("pamięć zapisała: {fact}")).collect();
+                self.items.push(Item::Notice(lines.join("\n")));
+            }
+            Event::Retry { text } => {
+                // Z ekranu znika poprzednia próba razem z błędem; pytanie zostaje raz.
+                if let Some(index) = self.items.iter().rposition(|item| matches!(item, Item::User(_))) {
+                    self.items.truncate(index);
+                }
+                self.items.push(Item::User(text));
+            }
             Event::Delta { author, text } => match &mut self.streaming {
                 Some((current, so_far)) if *current == author => so_far.push_str(&text),
                 _ => self.streaming = Some((author, text)),
@@ -594,7 +609,10 @@ async fn event_loop(terminal: &mut ratatui::DefaultTerminal, engine: &mut Engine
         }
         {
             let mut app = app.borrow_mut();
-            app.items.push(Item::User(line.clone()));
+            // Ponowienie pokazuje samo pytanie, a nie komendę.
+            if !matches!(line.as_str(), "/retry" | "/ponow" | "/powtorz") {
+                app.items.push(Item::User(line.clone()));
+            }
             app.scroll = 0;
         }
 

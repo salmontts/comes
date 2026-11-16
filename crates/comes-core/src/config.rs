@@ -73,6 +73,20 @@ history_messages = 12
 # Ile razy każdy model odpowiada w rozmowie model–model po jednej wiadomości od Ciebie.
 ai_turns = 2
 
+# Pamięć. Mały, szybki model czyta spis treści pamięci i wybiera, co pasuje do Twojej wypowiedzi
+# (także po czasie: „wczoraj”, „ostatnio”), a po każdej turze zapisuje nowe fakty, zadania i decyzje
+# oraz aktualizuje streszczenie rozmowy. Im szybszy model tutaj, tym mniej czekania.
+[memory]
+# Alias modelu pamięci. Bez tego wpisu używany jest router.fast, a potem default_model.
+model = "local"
+# Wybieranie kontekstu przez model pamięci. Wyłączone: samo wyszukiwanie po słowach.
+scout = true
+# Po tym czasie kontekst jest dobierany bez modelu pamięci.
+scout_timeout_s = 8
+# Automatyczny zapis faktów i streszczenia po każdej turze.
+auto_extract = true
+extract_timeout_s = 60
+
 # System 1: szybkie decyzje przed uruchomieniem modelu. Reguły działają zawsze.
 # Po ustawieniu base_url pytania, których reguły nie rozstrzygną, idą do modelu
 # decyzyjnego (API w kształcie TypeSafe Jev: POST {base_url}/decisions).
@@ -117,6 +131,8 @@ pub struct Config {
     #[serde(default)]
     pub session: SessionConfig,
     #[serde(default)]
+    pub memory: MemoryConfig,
+    #[serde(default)]
     pub system1: System1Config,
     #[serde(default)]
     /// Sekcja `[sandbox]`. Rdzeń jej nie interpretuje; należy do zamrożonego `comes-sandbox`.
@@ -136,6 +152,27 @@ pub struct SessionConfig {
 impl Default for SessionConfig {
     fn default() -> Self {
         Self { history_messages: 12, ai_turns: 2 }
+    }
+}
+
+/// Sekcja `[memory]`: mały model pamięci („hipokamp”).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct MemoryConfig {
+    /// Alias modelu pamięci. Brak oznacza `router.fast`, a potem `default_model`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Czy model pamięci wybiera kontekst przed wypowiedzią.
+    pub scout: bool,
+    pub scout_timeout_s: u64,
+    /// Czy po każdej turze model pamięci zapisuje fakty i streszczenie rozmowy.
+    pub auto_extract: bool,
+    pub extract_timeout_s: u64,
+}
+
+impl Default for MemoryConfig {
+    fn default() -> Self {
+        Self { model: None, scout: true, scout_timeout_s: 8, auto_extract: true, extract_timeout_s: 60 }
     }
 }
 
@@ -238,6 +275,12 @@ impl Config {
                 "[system1]: confidence musi być w zakresie od 0 do 1, a timeout_ms większy od zera".into(),
             ));
         }
+        if let Some(alias) = config.memory.model.as_ref().filter(|a| !config.models.contains_key(*a)) {
+            return Err(CoreError::Config(format!("memory.model = \"{alias}\", ale nie ma sekcji [models.{alias}]")));
+        }
+        if config.memory.scout_timeout_s == 0 || config.memory.extract_timeout_s == 0 {
+            return Err(CoreError::Config("[memory]: limity czasu muszą być większe od zera".into()));
+        }
         if config.session.ai_turns == 0 || config.session.ai_turns > 10 {
             return Err(CoreError::Config("[session]: ai_turns musi być w zakresie od 1 do 10".into()));
         }
@@ -255,6 +298,11 @@ impl Config {
             }
             Err(e) => Err(e.into()),
         }
+    }
+
+    /// Alias modelu pamięci: `memory.model`, potem `router.fast`, potem `default_model`.
+    pub fn memory_model(&self) -> &str {
+        self.memory.model.as_deref().or(self.router.fast.as_deref()).unwrap_or(&self.default_model)
     }
 
     /// Dopasowuje to, jak użytkownik nazwał model w rozmowie, do aliasu z konfiguracji.
@@ -339,6 +387,12 @@ mod tests {
         assert_eq!(targets, ["claude", "lovable", "plik"]);
         assert_eq!(config.router.deep.as_deref(), Some("local"));
         assert_eq!(config.system1, System1Config::default());
+        assert_eq!(config.memory, MemoryConfig { model: Some("local".into()), ..Default::default() });
+        assert_eq!(config.memory_model(), "local");
+        let no_memory = DEFAULT_CONFIG.replace("[memory]\n", "[memory]\n#").replace("model = \"local\"\n# Wybieranie", "\n# Wybieranie");
+        assert_eq!(Config::parse(&no_memory).unwrap().memory_model(), "local", "bez wpisu: router.fast");
+        let bad_memory = DEFAULT_CONFIG.replace("[memory]\n# Alias modelu pamięci. Bez tego wpisu używany jest router.fast, a potem default_model.\nmodel = \"local\"", "[memory]\nmodel = \"gpt\"");
+        assert!(Config::parse(&bad_memory).unwrap_err().to_string().contains("memory.model"));
         assert_eq!(config.sandbox.get("boot_timeout_s").and_then(|v| v.as_integer()), Some(120));
         assert!(config.sandbox.get("vm").is_none());
     }

@@ -1,0 +1,11 @@
+# Wtyczka COMES: system plików.
+# Czytanie w katalogu, w którym uruchomiono COMES, nie wymaga pytania. Czytanie poza nim,
+# pliki wyglądające na sekrety oraz każdy zapis i edycja wymagają Twojego potwierdzenia.
+name = "filesystem"
+kind = "builtin"
+enabled = true
+description = "Pliki: drzewo katalogów, czytanie, szukanie w treści, zapis i edycja."
+
+[config]
+# Nazwy katalogów i plików pomijanych przy listowaniu i szukaniu.
+ignore = ["target", ".git", "node_modules", ".idea", ".DS_Store", "__pycache__", ".venv"]
