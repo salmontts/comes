@@ -15,7 +15,9 @@ Samo `comes` otwiera okno rozmowy. `comes chat --plain` uruchamia tryb liniowy (
 
 ## Rozmowa
 
-Model, z którym rozmawiasz, jest samym COMES. W wiadomości systemowej dostaje swoją tożsamość, listę modeli ze stanem gotowości, bieżącą datę, instrukcje włączonych wtyczek i narzędzia. Twoich zdań nikt nie zgaduje po słowach kluczowych: model sam decyduje, czy użyć narzędzia, i może to robić kilka razy w jednej wypowiedzi.
+Model, z którym rozmawiasz, jest samym COMES. W wiadomości systemowej dostaje swoją tożsamość, listę modeli ze stanem gotowości, instrukcje włączonych wtyczek i narzędzia. Twoich zdań nikt nie zgaduje po słowach kluczowych: model sam decyduje, czy użyć narzędzia, i może to robić kilka razy w jednej wypowiedzi.
+
+Czas wysłania i to, co pamięć dobrała do Twojej wypowiedzi, dochodzą na jej początku, w bloku `<kontekst>`. Blok zostaje w rozmowie bez zmian i podaje tylko to, czego model jeszcze nie dostał. Dzięki temu każde zapytanie zaczyna się dokładnie tak jak poprzednie, a model (lokalny albo u dostawcy) nie przetwarza całej rozmowy od nowa, tylko jej nowy koniec. Pod odpowiedzią widać, ile tokenów wejścia przyszło z pamięci podręcznej modelu.
 
 | Narzędzia modelu | Co robią |
 | :--- | :--- |
@@ -46,6 +48,7 @@ To samo jest dostępne jako komendy. Wpisanie `/` otwiera podpowiedzi, Tab uzupe
 | `@<nazwa> <treść>` | Wiadomość tylko do jednego modelu z grupy lub okna. |
 | `/memory` | Stan pamięci. `/memory <pytanie>` szuka; `/memory model <nazwa>`, `/memory auto on\|off`, `/memory scout on\|off` zmieniają ustawienia; `/memory tidy` robi porządki. |
 | `/plugins` | Lista wtyczek. `/plugins enable\|disable <nazwa>`, `/plugins reload`. |
+| `/secret <NAZWA>` | Wartość dla wtyczki (np. token serwera MCP) w zamaskowanym polu. Trafia do `.env`, model jej nie widzi. |
 | `/handoff <cel> <zadanie>` | Przekazuje zadanie z kontekstem z pamięci do innego narzędzia (schowek, plik). |
 | `/help` | Lista komend. |
 | `/copy`, `/clear`, `/start`, `/quit` | Tylko w oknie: kopiuje ostatnią odpowiedź, czyści ekran, pokazuje baner, kończy. |
@@ -71,6 +74,7 @@ Modele to sekcje `[models.<alias>]` w `config.toml`. Dostawcy: `ollama` (lokalni
 - Zmienna środowiskowa o tej samej nazwie (`ANTHROPIC_API_KEY`, `GEMINI_API_KEY`) ma pierwszeństwo przed plikiem.
 - **Dodanie modelu chmurowego** wymaga potwierdzenia jednym klawiszem. Model chmurowy dostaje Twoje wiadomości i to, co dobrała pamięć; każde takie zapytanie jest zapisywane w `outbound.log`.
 - **Modele lokalne z rozumowaniem** (np. `qwen3`) potrafią długo myśleć przed odpowiedzią. Wpis `effort = "low"` albo `effort = "none"` w sekcji modelu skraca ten czas.
+- **Pamięć podręczna u dostawcy.** Ollama i Gemini zapamiętują powtarzający się początek zapytania same. Claude dostaje w każdym zapytaniu rozmowy prośbę o zapamiętanie (`cache_control`), więc kolejne tury płacą za powtórzoną część ułamek ceny.
 
 ## Wtyczki
 
@@ -88,7 +92,9 @@ Wtyczki wbudowane mają kod w programie, a manifest je włącza, wyłącza i kon
 
 **Wtyczka zewnętrzna** to dowolny program: skrypt albo binarka. Wystarczy katalog `plugins/<nazwa>/` z manifestem, w którym jest `kind = "external"`, `command` oraz lista `[[tools]]`. Gdy model wywoła narzędzie, COMES uruchamia program w katalogu wtyczki, podaje na standardowe wejście `{"tool": "<nazwa>", "arguments": {...}}` i czyta wynik ze standardowego wyjścia. Format manifestu z przykładem jest w [plugins/README.md](plugins/README.md).
 
-Wtyczka zewnętrzna to kod uruchamiany z Twoimi uprawnieniami, więc nie włącza się sama: po wrzuceniu do katalogu ma stan „wymaga zatwierdzenia”. Włączasz ją komendą `/plugins enable <nazwa>`; gdy o włączenie prosi model, COMES pyta Cię o zgodę. Zatwierdzenie dotyczy konkretnej zawartości katalogu, więc po zmianie plików wtyczki trzeba ją zatwierdzić ponownie. Proces wtyczki nie widzi kluczy API.
+**Wtyczka MCP** (`kind = "mcp"`) to serwer narzędzi w standardzie Model Context Protocol, w którym powstały już tysiące gotowych serwerów (pliki, bazy danych, GitHub, przeglądarka i inne). Manifest podaje tylko polecenie, które uruchamia serwer; narzędzia i ich opisy podaje sam serwer. COMES uruchamia go przy pierwszym użyciu wtyczki, trzyma do końca rozmowy i wystawia modelowi jego narzędzia pod nazwami `<wtyczka>__<narzędzie>`. Domyślnie wtyczka MCP jest ładowana na żądanie, a przed każdym narzędziem, którego serwer nie oznaczył jako tylko do odczytu, COMES pyta Cię o zgodę. Token, którego serwer potrzebuje, wpisujesz komendą `/secret <NAZWA>`, a manifest wymienia go w `env`. Przykład jest w [plugins/README.md](plugins/README.md).
+
+Wtyczka zewnętrzna i wtyczka MCP to kod uruchamiany z Twoimi uprawnieniami, więc nie włączają się same: po wrzuceniu do katalogu mają stan „wymaga zatwierdzenia”. Włączasz je komendą `/plugins enable <nazwa>`; gdy o włączenie prosi model, COMES pyta Cię o zgodę i pokazuje całe polecenie. Zatwierdzenie dotyczy konkretnej zawartości katalogu, więc po zmianie plików wtyczki trzeba ją zatwierdzić ponownie. Proces wtyczki nie widzi kluczy API; serwer MCP dostaje tylko zmienne wymienione w jego `env`.
 
 ## Pamięć
 
@@ -108,12 +114,12 @@ Model rozmowy ma też własne narzędzia: `memory_search` (pytanie w zwykłym j�
 
 Porządek w pamięci:
 
-- **Zadania i błędy mają stan.** Otwarte są pokazywane modelowi przed każdą wypowiedzią; zamknięte (`memory_update` ze `status=done` albo automat po turze) znikają z tej listy, ale zostają w pamięci.
+- **Zadania i błędy mają stan.** Model dostaje listę otwartych na początku rozmowy i ponownie po każdej jej zmianie; zamknięte (`memory_update` ze `status=done` albo automat po turze) znikają z tej listy, ale zostają w pamięci.
 - **Podobne węzły.** Gdy model chce zapisać coś, co brzmi jak istniejący węzeł, dostaje listę podobnych i sam decyduje, czy chodzi o to samo.
 - **Wycofanie faktu.** `memory_forget` usuwa pojedynczy fakt albo cały węzeł; jedno i drugie wymaga Twojego potwierdzenia.
 - **`/memory tidy`.** Model pamięci wskazuje węzły opisujące to samo, a Ty zatwierdzasz każde połączenie.
 
-Gdy rozmowa jest dłuższa niż okno (`session.history_messages`), miejsce starszych wypowiedzi zajmuje streszczenie rozmowy.
+Gdy rozmowa jest dłuższa niż okno (`session.history_messages`), miejsce starszych wypowiedzi zajmuje streszczenie rozmowy. Okno przesuwa się skokami o połowę swojej długości, a nie co turę, i streszczenie zmienia się tylko przy skoku: między skokami początek zapytania zostaje taki sam.
 
 ## Pliki
 
@@ -142,7 +148,7 @@ Katalog danych to `$COMES_HOME`, a domyślnie `~/.comes` (uprawnienia `0700`). J
 | Plik | Zawartość |
 | :--- | :--- |
 | `config.toml` | Modele, model domyślny, nazwa użytkownika, ustawienia pamięci i rozmowy. Tworzony przy pierwszym uruchomieniu. |
-| `.env` | Klucze API wpisane w oknie. |
+| `.env` | Klucze API i sekrety wtyczek wpisane w oknie. |
 | `identity.md` | Opcjonalnie: Twój opis tego, jaki COMES ma być. Doklejany do wiadomości systemowej. |
 | `graph.db` | Pamięć: graf faktów i historia rozmów (SQLite). |
 | `plugins/` | Wtyczki, każda w swoim katalogu z `plugin.toml`. |
@@ -152,7 +158,7 @@ Katalog danych to `$COMES_HOME`, a domyślnie `~/.comes` (uprawnienia `0700`). J
 
 | Crate | Rola |
 | :--- | :--- |
-| `comes-core` | Rdzeń: konfiguracja, klucze, sesja rozmowy z pętlą narzędzi, rejestr wtyczek i wtyczki wbudowane, handoff. |
+| `comes-core` | Rdzeń: konfiguracja, klucze, sesja rozmowy z pętlą narzędzi, rejestr wtyczek, wtyczki wbudowane, klient MCP, handoff. |
 | `comes-graph` | Graf `petgraph` z zapisem do SQLite, znaczniki czasu, indeks FTS5, dziennik rozmów. |
 | `comes-llm` | Adaptery modeli: Ollama, Anthropic, Gemini. Narzędzia i strumieniowanie w formacie każdego dostawcy. |
 | `comes-cli` | Polecenie `comes`: okno rozmowy (`ratatui`) i tryb liniowy. |
@@ -169,7 +175,8 @@ Decyzje architektoniczne są w [DECISIONS.md](DECISIONS.md), historia projektu w
 ## Czego jeszcze nie ma
 
 - Strumieniowania odpowiedzi Claude.
-- Piaskownicy dla wtyczek zewnętrznych: działają z uprawnieniami użytkownika, a jedynym zabezpieczeniem jest zatwierdzenie.
+- Piaskownicy dla wtyczek zewnętrznych i serwerów MCP: działają z uprawnieniami użytkownika, a jedynym zabezpieczeniem jest zatwierdzenie i pytanie przed narzędziami, które coś zmieniają.
+- Pełnego MCP: COMES łączy się z serwerami uruchamianymi lokalnie (stdio) i używa ich narzędzi. Nie obsługuje serwerów przez HTTP, logowania OAuth, zasobów, promptów ani obrazów w wynikach (model dostaje tekst).
 - Wyrażeń regularnych w `fs_search` i cofania zmian w plikach.
 - Narzędzia do uruchamiania poleceń; nie powstanie, dopóki nie ma piaskownicy.
 - Automatycznych porządków w pamięci: `/memory tidy` trzeba uruchomić samemu.

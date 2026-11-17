@@ -45,7 +45,7 @@ enum Arg {
 }
 
 /// Komendy pokazywane w palecie po wpisaniu `/`.
-const COMMANDS: [(&str, Arg, &str); 22] = [
+const COMMANDS: [(&str, Arg, &str); 23] = [
     ("/model", Arg::Model, "zmienia rozmówcę, rozmowa trwa dalej"),
     ("/models", Arg::None, "modele i ich stan"),
     ("/new", Arg::Model, "nowa, pusta rozmowa"),
@@ -62,6 +62,7 @@ const COMMANDS: [(&str, Arg, &str); 22] = [
     ("/memory", Arg::Memory, "pamięć: stan, szukanie, model pamięci"),
     ("/modules", Arg::None, "to samo co /plugins"),
     ("/plugins", Arg::Plugins, "wtyczki: lista, enable, disable, reload"),
+    ("/secret", Arg::None, "wartość dla wtyczki w zamaskowanym polu: /secret <NAZWA>"),
     ("/handoff", Arg::None, "przekazanie zadania: /handoff <cel> <zadanie>"),
     ("/copy", Arg::None, "kopiuje ostatnią odpowiedź do schowka"),
     ("/clear", Arg::None, "czyści ekran (rozmowa zostaje)"),
@@ -157,10 +158,10 @@ impl App {
                 self.streaming = None;
                 self.items.push(Item::Tool(format!("{author}: {tool}({args})")));
             }
-            Event::Reply { author, text, model, cloud, input_tokens, output_tokens, elapsed } => {
+            Event::Reply { author, text, model, cloud, input_tokens, output_tokens, cached_tokens, elapsed } => {
                 self.working = None;
                 self.streaming = None;
-                let meta = chat::reply_meta(&model, cloud, input_tokens, output_tokens, elapsed);
+                let meta = chat::reply_meta(&model, cloud, input_tokens, output_tokens, cached_tokens, elapsed);
                 self.items.push(Item::Reply { author, text: text.trim().to_string(), meta });
             }
             Event::Remembered(facts) => {

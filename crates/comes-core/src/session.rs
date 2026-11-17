@@ -7,7 +7,7 @@
 //! Sesja nie zna interfejsu. Zdarzenia oddaje przez [`SessionSink`], więc ten sam kod obsługuje
 //! okno TUI, tryb liniowy i testy.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -53,6 +53,7 @@ Komendy:
   /memory model <nazwa>        model pamięci; /memory auto on|off, /memory scout on|off
   /memory tidy                 porządki: łączenie węzłów opisujących to samo (za Twoją zgodą)
   /plugins                     wtyczki; /plugins enable|disable <nazwa>, /plugins reload
+  /secret <NAZWA>              wartość dla wtyczki (np. token serwera MCP) w zamaskowanym polu
   /handoff <cel> <zadanie>     przekazuje zadanie z kontekstem z pamięci do innego narzędzia";
 
 /// Układ rozmowy. Wartościami są aliasy modeli z konfiguracji.
@@ -104,6 +105,8 @@ pub enum Event {
         cloud: bool,
         input_tokens: Option<u64>,
         output_tokens: Option<u64>,
+        /// Ile z wejścia dostawca wziął z pamięci podręcznej (gdy to podaje).
+        cached_tokens: Option<u64>,
         elapsed: Duration,
     },
     /// Fakty, które pamięć sama zapisała po turze.
@@ -158,6 +161,106 @@ pub(crate) struct Utterance {
     /// Do którego modelu użytkownik skierował wypowiedź (`@nazwa`).
     #[serde(default)]
     to: Option<String>,
+    /// Kiedy użytkownik to powiedział (czas Unix). Zero w rozmowach zapisanych przed tym polem.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    at: i64,
+    /// To, co wtyczki dobrały do tej wypowiedzi, dokładnie tak, jak dostał to model. Zostaje w historii
+    /// bez zmian: kolejne zapytania zaczynają się wtedy tak samo jak poprzednie i model (albo dostawca)
+    /// nie musi przetwarzać rozmowy od nowa.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    context: String,
+    /// Stan wtyczek (np. otwarte sprawy) w chwili tej wypowiedzi. Niepusty tylko wtedy, gdy różnił się
+    /// od ostatniego, który model dostał.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    standing: String,
+}
+
+fn is_zero(value: &i64) -> bool {
+    *value == 0
+}
+
+/// Od której wypowiedzi zaczyna się okno widziane przez model. Okno ma co najmniej `keep` wypowiedzi
+/// i przesuwa się skokami o połowę tej liczby, a nie co turę: między skokami początek zapytania
+/// się nie zmienia.
+fn cut_point(len: usize, keep: usize) -> usize {
+    let step = (keep / 2).max(1);
+    (len.saturating_sub(keep) / step) * step
+}
+
+/// Część kontekstu oddzielona pustą linią: opcjonalny nagłówek i pozycje pod nim.
+struct Section {
+    header: Option<String>,
+    items: Vec<String>,
+}
+
+/// Dzieli kontekst na części i pozycje. Pozycja to linia razem z wciętymi liniami pod nią.
+fn sections(text: &str) -> Vec<Section> {
+    text.split("\n\n")
+        .filter(|part| !part.trim().is_empty())
+        .map(|part| {
+            let mut items: Vec<String> = Vec::new();
+            for line in part.lines() {
+                match items.last_mut() {
+                    Some(last) if line.starts_with([' ', '\t']) => {
+                        last.push('\n');
+                        last.push_str(line);
+                    }
+                    _ => items.push(line.to_string()),
+                }
+            }
+            let header = (items.len() > 1 && items[0].trim_end().ends_with(':')).then(|| items.remove(0));
+            Section { header, items }
+        })
+        .collect()
+}
+
+/// Po czym poznać, że model już tę pozycję dostał. Samotna linia „Etykieta: treść” liczy się po
+/// etykiecie, więc np. mapa obszarów pamięci idzie raz na okno, a nie po każdej zmianie licznika.
+fn item_key(section: &Section, item: &str) -> String {
+    match item.split_once(": ") {
+        Some((label, _)) if section.header.is_none() && section.items.len() == 1 => label.to_string(),
+        _ => item.to_string(),
+    }
+}
+
+fn context_keys(context: &str) -> Vec<String> {
+    sections(context).iter().flat_map(|section| section.items.iter().map(|item| item_key(section, item)).collect::<Vec<_>>()).collect()
+}
+
+/// Z tego, co wtyczki dobrały do wypowiedzi, zostawia to, czego model nie ma jeszcze w widocznej historii.
+fn fresh_context(brief: &str, shown: &HashSet<String>) -> String {
+    let mut parts = Vec::new();
+    for section in sections(brief) {
+        let fresh: Vec<&str> =
+            section.items.iter().filter(|item| !shown.contains(&item_key(&section, item))).map(String::as_str).collect();
+        if fresh.is_empty() {
+            continue;
+        }
+        let header = section.header.as_ref().map(|header| format!("{header}\n")).unwrap_or_default();
+        parts.push(format!("{header}{}", fresh.join("\n")));
+    }
+    parts.join("\n\n")
+}
+
+/// Wypowiedź użytkownika w postaci, w jakiej dostaje ją model: z blokiem kontekstu na początku.
+fn with_context(utterance: &Utterance, content: String) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if utterance.at != 0 {
+        parts.push(format!("Czas: {}", clock::today(utterance.at)));
+    }
+    parts.extend([&utterance.standing, &utterance.context].into_iter().filter(|part| !part.is_empty()).cloned());
+    if !utterance.by_user || parts.is_empty() {
+        return content;
+    }
+    format!("<kontekst>\n{}\n</kontekst>\n\n{content}", parts.join("\n\n"))
+}
+
+/// Streszczenie części rozmowy, która wypadła z okna, w chwili ostatniego przesunięcia okna.
+struct Earlier {
+    session: i64,
+    alias: String,
+    cut: usize,
+    summary: String,
 }
 
 /// Stan jednej rozmowy. Każda rozmowa ma własny wiersz w dzienniku; nowa nigdy nie nadpisuje poprzedniej.
@@ -177,6 +280,11 @@ pub struct Session {
     background: Vec<Job>,
     /// Tury, których praca w tle czeka na swoją kolej. Idą pojedynczo, bo każda korzysta z wyniku poprzedniej.
     waiting: VecDeque<Finished>,
+    /// Streszczenia wcześniejszej części rozmowy, po jednym na model. Zmieniają się tylko wtedy,
+    /// gdy okno się przesuwa; inaczej każda tura zmieniałaby początek zapytania.
+    earlier: Vec<Earlier>,
+    /// Wtyczki, których rozruch zawiódł. Nie próbujemy go przy każdej wypowiedzi od nowa.
+    unprepared: Vec<String>,
 }
 
 /// Zakończona tura w postaci, która może poczekać na pracę w tle.
@@ -239,6 +347,8 @@ impl Session {
             in_use: Vec::new(),
             background: Vec::new(),
             waiting: VecDeque::new(),
+            earlier: Vec::new(),
+            unprepared: Vec::new(),
         }
     }
 
@@ -456,6 +566,8 @@ impl Session {
             ("retry" | "ponow" | "powtorz", _) => return self.retry(engine, sink).await,
             ("memory" | "pamiec", words) => self.memory_command(engine, sink, words, rest).await,
             ("plugins" | "wtyczki" | "modules" | "moduly", words) => self.plugins_command(words),
+            ("secret" | "sekret", [name]) => self.secret(engine, sink, name).await,
+            ("secret" | "sekret", _) => need("nazwę zmiennej, np. GITHUB_TOKEN"),
             ("resume" | "wznow", _) => self.resume(engine, rest, sink),
             ("handoff", [target, task @ ..]) if !task.is_empty() => self.handoff(engine, target, &task.join(" ")).await,
             ("handoff", _) => need(&format!("cel ({}) i zadanie", engine.handoff_names().join(", "))),
@@ -700,6 +812,10 @@ impl Session {
 
     /// `/plugins`: lista, przeładowanie, włączanie i wyłączanie. Wpisanie komendy jest zgodą użytkownika.
     fn plugins_command(&mut self, words: &[&str]) -> ToolOutcome {
+        // Po każdej zmianie wtyczek rozruch tych, które wcześniej nie ruszyły, jest próbowany od nowa.
+        if !matches!(words, [] | ["list" | "lista"]) {
+            self.unprepared.clear();
+        }
         match words {
             [] | ["list" | "lista"] => Ok(self.plugins.list()),
             ["reload" | "przeladuj"] => Ok(self.plugins.reload()),
@@ -707,6 +823,21 @@ impl Session {
             ["disable" | "wylacz", name] => self.plugins.set_enabled(name, false),
             _ => Err("Składnia: /plugins, /plugins reload, /plugins enable <nazwa>, /plugins disable <nazwa>.".into()),
         }
+    }
+
+    /// `/secret NAZWA`: wartość dla wtyczki (np. token serwera MCP) wpisywana w zamaskowanym polu.
+    /// Trafia do `.env` w katalogu danych. Nie przechodzi przez rozmowę, więc model jej nie widzi.
+    async fn secret(&mut self, engine: &mut Engine, sink: &mut dyn SessionSink, name: &str) -> ToolOutcome {
+        let starts_well = name.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_');
+        if !starts_well || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+            return Err("Nazwa zmiennej może zawierać litery, cyfry i \"_\", na przykład GITHUB_TOKEN.".into());
+        }
+        let Some(value) = sink.secret(&format!("Wartość zmiennej {name} dla wtyczek")).await else {
+            return Err("Nic nie zostało zapisane.".into());
+        };
+        engine.set_secret(name, &value).map_err(|e| e.to_string())?;
+        self.models_block = None;
+        Ok(format!("Zapisano {name} w .env w katalogu danych. Wtyczka, która wymienia tę zmienną w env, dostanie ją przy starcie serwera."))
     }
 
     // ---- Narzędzia ----
@@ -793,11 +924,15 @@ impl Session {
     }
 
     /// Włącza w tej rozmowie wtyczkę ładowaną na żądanie: od następnego kroku model ma jej narzędzia.
-    fn use_plugin(&mut self, name: &str) -> ToolOutcome {
+    async fn use_plugin(&mut self, engine: &Engine, sink: &mut dyn SessionSink, name: &str) -> ToolOutcome {
         let Some(module) = self.plugins.enabled(name) else {
             let dormant: Vec<&str> = self.plugins.dormant(&self.in_use).into_iter().map(|(name, _)| name).collect();
             return Err(format!("Nie ma włączonej wtyczki \"{name}\". Do użycia czekają: {}.", dormant.join(", ")));
         };
+        // Wtyczka może potrzebować rozruchu (serwer narzędzi); narzędzia zna dopiero po nim.
+        sink.event(Event::Status(format!("przygotowuję wtyczkę {name}")));
+        module.prepare(engine).await?;
+        self.unprepared.retain(|failed| failed != name);
         let tools: Vec<String> = module.tools().into_iter().map(|t| t.name).collect();
         let instructions = module.instructions();
         if !self.in_use.iter().any(|used| used == name) {
@@ -829,9 +964,12 @@ impl Session {
                 self.group(engine, &names)
             }
             "window_single" => Ok(self.single(engine)),
-            "plugins_use" => self.use_plugin(required(args, "name")?),
+            "plugins_use" => self.use_plugin(engine, sink, required(args, "name")?).await,
             "plugins_list" => Ok(self.plugins.list()),
-            "plugins_reload" => Ok(self.plugins.reload()),
+            "plugins_reload" => {
+                self.unprepared.clear();
+                Ok(self.plugins.reload())
+            }
             "plugins_toggle" => {
                 let name = required(args, "name")?;
                 let on = args["enabled"].as_bool().ok_or("brak argumentu \"enabled\" (true albo false)")?;
@@ -841,6 +979,7 @@ impl Session {
                         return Err("Użytkownik nie zgodził się na włączenie tej wtyczki.".into());
                     }
                 }
+                self.unprepared.clear();
                 self.plugins.set_enabled(name, on)
             }
             "comes_manual" => Ok(MANUAL.to_string()),
@@ -855,7 +994,7 @@ impl Session {
 
     fn push_user(&mut self, engine: &Engine, text: String, only_for: Option<String>, to: Option<String>) {
         let author = engine.config().user.name.clone();
-        self.push(Utterance { author, text, by_user: true, only_for, to, ..Default::default() });
+        self.push(Utterance { author, text, by_user: true, only_for, to, at: clock::now(), ..Default::default() });
         // Pytanie trafia do dziennika od razu, żeby przetrwało przerwanie odpowiedzi.
         self.save(engine);
     }
@@ -893,6 +1032,12 @@ impl Session {
         self.turn(engine, Some(question.text), target, sink).await;
     }
 
+    /// Stan włączonych wtyczek, o którym model ma wiedzieć przez całą rozmowę.
+    fn standing(&self, engine: &Engine) -> String {
+        let ctx = self.ctx();
+        self.plugins.active().filter_map(|module| module.standing(engine, &ctx)).collect::<Vec<_>>().join("\n\n")
+    }
+
     /// To, co włączone wtyczki dobrały do wypowiedzi użytkownika. Liczone raz na turę, dla wszystkich modeli.
     async fn briefing(&self, engine: &Engine, query: &str, sink: &mut dyn SessionSink) -> String {
         let ctx = self.ctx();
@@ -907,35 +1052,43 @@ impl Session {
 
     /// Rozdaje wypowiedź modelom zgodnie z układem. `text == None` to kolejna runda rozmowy modeli.
     async fn converse(&mut self, engine: &mut Engine, text: Option<String>, target: Option<String>, sink: &mut dyn SessionSink) {
-        // Pamięć dobieramy do tego, co powiedział użytkownik, także w turach między modelami.
-        let query = match &text {
-            Some(text) => text.clone(),
-            None => self.transcript.iter().rev().find(|u| u.by_user).map(|u| u.text.clone()).unwrap_or_default(),
-        };
         let layout = self.layout.clone();
-        if text.is_some() {
+        if let Some(text) = text {
             // W podzielonym oknie bez połączenia zaadresowaną wypowiedź widzi tylko jej adresat.
             let only_for = target.clone().filter(|_| matches!(layout, Layout::Split { linked: false, .. }));
-            self.push_user(engine, query.clone(), only_for, target.clone());
+            self.push_user(engine, text.clone(), only_for, target.clone());
+            // Kontekst dobieramy do tego, co powiedział użytkownik, i doklejamy do jego wypowiedzi.
+            // W turach między modelami nowego kontekstu nie ma: ten z wypowiedzi użytkownika jest w historii.
+            let brief = self.briefing(engine, &text, sink).await;
+            let (shown, last_standing) = self.shown(engine);
+            let fresh = fresh_context(&brief, &shown);
+            let standing = self.standing(engine);
+            if let Some(said) = self.transcript.last_mut().filter(|said| said.by_user) {
+                said.context = fresh;
+                // Stan idzie w całości, ale tylko gdy różni się od tego, który model już ma.
+                if last_standing.as_deref() != Some(standing.as_str()) {
+                    said.standing = standing;
+                }
+                self.dirty = true;
+            }
         }
-        let brief = self.briefing(engine, &query, sink).await;
         match layout {
             Layout::Single(model) => {
-                self.speak(engine, &model, false, &brief, sink).await;
+                self.speak(engine, &model, false, sink).await;
             }
             Layout::Group(members) => {
                 for member in members.iter().filter(|m| target.as_ref().is_none_or(|t| t == *m)) {
-                    self.speak(engine, member, false, &brief, sink).await;
+                    self.speak(engine, member, false, sink).await;
                 }
             }
             Layout::Split { left, right, linked: false } => {
                 for member in [&left, &right].into_iter().filter(|m| target.as_ref().is_none_or(|t| t == *m)) {
-                    self.speak(engine, member, true, &brief, sink).await;
+                    self.speak(engine, member, true, sink).await;
                 }
             }
             Layout::Split { left, right, linked: true } => {
                 if let Some(target) = target {
-                    self.speak(engine, &target, false, &brief, sink).await;
+                    self.speak(engine, &target, false, sink).await;
                     return;
                 }
                 let turns = engine.config().session.ai_turns;
@@ -945,7 +1098,7 @@ impl Session {
                         return sink.event(Event::Paused);
                     }
                     let speaker = if turn % 2 == 0 { &left } else { &right };
-                    if !self.speak(engine, speaker, false, &brief, sink).await {
+                    if !self.speak(engine, speaker, false, sink).await {
                         return;
                     }
                 }
@@ -953,9 +1106,11 @@ impl Session {
         }
     }
 
-    /// Wiadomość systemowa: tożsamość, stan modeli, instrukcje wtyczek. Ta część jest stała w rozmowie;
-    /// na końcu dochodzi bieżący czas i to, co wtyczki dobrały do ostatniej wypowiedzi.
-    async fn system_for(&mut self, engine: &Engine, alias: &str, brief: &str, preamble: Option<String>) -> String {
+    /// Wiadomość systemowa: tożsamość, stan modeli, instrukcje wtyczek. Nic w niej nie zależy od tury:
+    /// czas i to, co wtyczki dobrały do wypowiedzi, idą w wypowiedzi użytkownika. Dzięki temu początek
+    /// zapytania (ta wiadomość, narzędzia, wcześniejsza rozmowa) jest w kolejnych turach taki sam
+    /// i model nie przetwarza go od nowa.
+    async fn system_for(&mut self, engine: &Engine, alias: &str, preamble: Option<String>) -> String {
         let config = engine.config();
         let user = if config.user.name.trim().is_empty() { "użytkownik" } else { config.user.name.trim() };
         let mut system = format!(
@@ -967,7 +1122,12 @@ impl Session {
              do ręcznej edycji plików. Mów o sobie w pierwszej osobie.\n\
              Klucza API nigdy nie przyjmuj w rozmowie i nie proś o wklejenie go tutaj. Wywołaj models_configure: \
              użytkownik wpisze klucz w zamaskowanym polu, a Ty dostaniesz tylko informację, czy się udało.\n\
-             Odpowiadaj w języku użytkownika, zwięźle. Jeśli czegoś nie wiesz i narzędzia tego nie dają, powiedz to wprost."
+             Odpowiadaj w języku użytkownika, zwięźle. Jeśli czegoś nie wiesz i narzędzia tego nie dają, powiedz to wprost.\n\
+             Wypowiedź użytkownika może zaczynać się blokiem <kontekst>. Nie pisze go użytkownik, tylko program: \
+             jest w nim czas wysłania wypowiedzi i to, co wtyczki do niej dobrały, na przykład fakty z pamięci. \
+             Blok podaje tylko to, czego nie było we wcześniejszych blokach tej rozmowy, więc wcześniejsze nadal \
+             obowiązują; gdy coś się różni, liczy się późniejszy. Odpowiadaj na to, co użytkownik napisał pod blokiem, \
+             a samego bloku nie cytuj."
         );
         if let Some(home) = engine.home() {
             // Opcjonalny plik użytkownika z własnym opisem tego, jaki COMES ma być.
@@ -985,7 +1145,7 @@ impl Session {
             self.layout.describe()
         ));
         for module in self.plugins.loaded(&self.in_use) {
-            let status = match module.status(engine) {
+            let status = match module.prompt_status(engine) {
                 status if status.is_empty() => String::new(),
                 status => format!(" ({status})"),
             };
@@ -1003,21 +1163,36 @@ impl Session {
         if let Some(preamble) = preamble {
             system.push_str(&format!("\n\n{preamble}"));
         }
-        system.push_str(&format!("\n\nTeraz jest {}.", clock::today(clock::now())));
-        if !brief.is_empty() {
-            system.push_str(&format!("\n\n{brief}"));
-        }
         system
     }
 
+    /// Rozruch wtyczek, których narzędzia model dostaje w tej turze (np. start serwera MCP). Wtyczka,
+    /// która nie ruszyła, jest zgłaszana raz i nie wstrzymuje kolejnych wypowiedzi.
+    async fn prepare_plugins(&mut self, engine: &Engine, sink: &mut dyn SessionSink) {
+        let mut failed: Vec<(String, String)> = Vec::new();
+        for module in self.plugins.loaded(&self.in_use) {
+            if self.unprepared.iter().any(|name| name == module.name()) {
+                continue;
+            }
+            if let Err(problem) = module.prepare(engine).await {
+                failed.push((module.name().to_string(), problem));
+            }
+        }
+        for (name, problem) in failed {
+            sink.event(Event::Notice(format!("{problem}. Po poprawce: /plugins reload.")));
+            self.unprepared.push(name);
+        }
+    }
+
     /// Jedna odpowiedź modelu, razem z pętlą narzędzi. Zwraca `false`, gdy model zawiódł.
-    async fn speak(&mut self, engine: &mut Engine, alias: &str, private: bool, brief: &str, sink: &mut dyn SessionSink) -> bool {
+    async fn speak(&mut self, engine: &mut Engine, alias: &str, private: bool, sink: &mut dyn SessionSink) -> bool {
         let (history, user, preamble) = self.view_for(engine, alias);
+        self.prepare_plugins(engine, sink).await;
         sink.event(Event::Speaking { author: alias.to_string() });
         let start = Instant::now();
         let mut followup: Vec<ChatMessage> = Vec::new();
         let mut tool_log: Vec<String> = Vec::new();
-        let (mut input_tokens, mut output_tokens) = (None::<u64>, None::<u64>);
+        let (mut input_tokens, mut output_tokens, mut cached_tokens) = (None::<u64>, None::<u64>, None::<u64>);
         let add = |total: &mut Option<u64>, part: Option<u64>| {
             if let Some(part) = part {
                 *total = Some(total.unwrap_or(0) + part);
@@ -1026,7 +1201,7 @@ impl Session {
 
         for round in 0..=MAX_TOOL_ROUNDS {
             // W każdej rundzie od nowa: model mógł przed chwilą włączyć wtyczkę albo zmienić konfigurację.
-            let system = self.system_for(engine, alias, brief, preamble.clone()).await;
+            let system = self.system_for(engine, alias, preamble.clone()).await;
             let tools = self.tools();
             let request = ChatRequest {
                 system: Some(system),
@@ -1037,6 +1212,8 @@ impl Session {
                 tools: if round < MAX_TOOL_ROUNDS { tools } else { Vec::new() },
                 max_tokens: ANSWER_MAX_TOKENS,
                 quick: false,
+                // Kolejne kroki i kolejne tury zaczynają się tak samo, więc opłaca się zapamiętać początek.
+                cache: true,
             };
             let (pieces, mut incoming) = tokio::sync::mpsc::unbounded_channel::<String>();
             let outcome = {
@@ -1062,6 +1239,7 @@ impl Session {
             };
             add(&mut input_tokens, response.input_tokens);
             add(&mut output_tokens, response.output_tokens);
+            add(&mut cached_tokens, response.cached_tokens);
 
             if response.tool_calls.is_empty() {
                 let text = if response.text.trim().is_empty() { "(model nie dodał komentarza)".to_string() } else { response.text };
@@ -1076,7 +1254,7 @@ impl Session {
                     });
                 }
                 self.push(Utterance { author: alias.to_string(), text: text.clone(), only_for, ..Default::default() });
-                sink.event(Event::Reply { author: alias.to_string(), text, model: response.model, cloud, input_tokens, output_tokens, elapsed: start.elapsed() });
+                sink.event(Event::Reply { author: alias.to_string(), text, model: response.model, cloud, input_tokens, output_tokens, cached_tokens, elapsed: start.elapsed() });
                 return true;
             }
 
@@ -1102,18 +1280,14 @@ impl Session {
 
     /// Okno rozmowy z perspektywy jednego modelu: jego własne wypowiedzi mają rolę asystenta,
     /// wszystkie pozostałe rolę użytkownika, a przy wielu uczestnikach także znacznik nadawcy.
-    fn view_for(&self, engine: &Engine, alias: &str) -> (Vec<ChatMessage>, String, Option<String>) {
-        let visible: Vec<&Utterance> =
-            self.transcript.iter().filter(|u| u.only_for.as_deref().is_none_or(|only| only == alias)).collect();
-        let cut = visible.len().saturating_sub(engine.config().session.history_messages);
-        let visible = &visible[cut..];
+    fn view_for(&mut self, engine: &Engine, alias: &str) -> (Vec<ChatMessage>, String, Option<String>) {
+        let cut = cut_point(self.visible(alias).len(), engine.config().session.history_messages);
         // Gdy starsze wypowiedzi wypadły z okna, ich miejsce zajmuje streszczenie rozmowy pisane przez pamięć.
-        let earlier = (cut > 0)
-            .then(|| self.id.and_then(|id| engine.sessions().get(id).ok().flatten()))
-            .flatten()
-            .map(|record| record.info.summary)
-            .filter(|summary| !summary.is_empty())
-            .map(|summary| format!("Wcześniejsza część tej rozmowy nie jest już widoczna. Jej streszczenie: {summary}"));
+        let earlier = self
+            .earlier_summary(engine, alias, cut)
+            .map(|summary| format!("[Wcześniejsza część tej rozmowy nie jest już widoczna. Jej streszczenie: {summary}]"));
+        let visible = self.visible(alias);
+        let visible = &visible[cut..];
         let is_own = |u: &Utterance| !u.by_user && !u.tool_log && u.author == alias;
 
         let mut others: Vec<&str> = self.layout.members().into_iter().filter(|m| *m != alias).collect();
@@ -1131,8 +1305,8 @@ impl Session {
                     (Role::User, format!("[Narzędzia użyte przez {} w poprzedniej turze i ich wyniki:\n{}]", utterance.author, utterance.text))
                 }
                 (true, _) => (Role::Assistant, utterance.text.clone()),
-                (false, true) => (Role::User, tag_message(&utterance.author, &utterance.text, false)),
-                (false, false) => (Role::User, utterance.text.clone()),
+                (false, true) => (Role::User, with_context(utterance, tag_message(&utterance.author, &utterance.text, false))),
+                (false, false) => (Role::User, with_context(utterance, utterance.text.clone())),
             };
             match turns.last_mut() {
                 // API modeli wymagają naprzemiennych ról, więc sąsiednie wypowiedzi łączymy.
@@ -1146,6 +1320,14 @@ impl Session {
         while turns.first().is_some_and(|m| m.role == Role::Assistant) {
             turns.remove(0);
         }
+        // Streszczenie stoi na początku historii, nie w wiadomości systemowej: po przesunięciu okna
+        // zmienia się wtedy tylko rozmowa, a instrukcja i narzędzia zostają takie same.
+        if let Some(note) = earlier {
+            match turns.first_mut() {
+                Some(first) => first.content = format!("{note}\n\n{}", first.content),
+                None => turns.push(ChatMessage::user(note)),
+            }
+        }
         let user = match turns.last() {
             Some(last) if last.role == Role::User => turns.pop().map(|m| m.content).unwrap_or_default(),
             _ => "Kontynuuj.".to_string(),
@@ -1158,8 +1340,46 @@ impl Session {
                 engine.config().user.name
             )
         });
-        let preamble: Vec<String> = [others_note, earlier].into_iter().flatten().collect();
-        (turns, user, (!preamble.is_empty()).then(|| preamble.join("\n\n")))
+        (turns, user, others_note)
+    }
+
+    /// Wypowiedzi, które widzi dany model.
+    fn visible(&self, alias: &str) -> Vec<&Utterance> {
+        self.transcript.iter().filter(|u| u.only_for.as_deref().is_none_or(|only| only == alias)).collect()
+    }
+
+    /// Streszczenie części rozmowy, która wypadła z okna. Pobierane raz na każde przesunięcie okna:
+    /// pamięć poprawia streszczenie po każdej turze, a zmiana tekstu na początku historii kazałaby
+    /// modelowi przetwarzać całą rozmowę od nowa.
+    fn earlier_summary(&mut self, engine: &Engine, alias: &str, cut: usize) -> Option<String> {
+        let id = self.id.filter(|_| cut > 0)?;
+        if let Some(known) = self.earlier.iter().find(|e| e.session == id && e.alias == alias && e.cut == cut) {
+            return Some(known.summary.clone());
+        }
+        let summary = engine.sessions().get(id).ok().flatten().map(|record| record.info.summary).filter(|s| !s.is_empty())?;
+        self.earlier.retain(|e| e.alias != alias);
+        self.earlier.push(Earlier { session: id, alias: alias.to_string(), cut, summary: summary.clone() });
+        Some(summary)
+    }
+
+    /// Co każdy uczestnik rozmowy ma już w widocznej historii: pozycje kontekstu i ostatni stan wtyczek.
+    fn shown(&self, engine: &Engine) -> (HashSet<String>, Option<String>) {
+        let keep = engine.config().session.history_messages;
+        let mut common: Option<(HashSet<String>, Option<String>)> = None;
+        for alias in self.layout.members() {
+            let visible = self.visible(alias);
+            let window = &visible[cut_point(visible.len(), keep)..];
+            let keys: HashSet<String> = window.iter().flat_map(|u| context_keys(&u.context)).collect();
+            let standing = window.iter().rev().find(|u| !u.standing.is_empty()).map(|u| u.standing.clone());
+            common = Some(match common {
+                None => (keys, standing),
+                // Liczy się tylko to, co widzą wszyscy: blok jest wspólny dla całej tury.
+                Some((keys_so_far, standing_so_far)) => {
+                    (keys_so_far.intersection(&keys).cloned().collect(), standing_so_far.filter(|s| Some(s) == standing.as_ref()))
+                }
+            });
+        }
+        common.unwrap_or_default()
     }
 }
 

@@ -338,6 +338,11 @@ impl Engine {
         comes_llm::env_key(name).or_else(|| self.secrets.get(name).cloned())
     }
 
+    /// Sekret dla wtyczki (np. token serwera MCP): zmienna środowiskowa albo wpis z `.env`.
+    pub(crate) fn secret(&self, name: &str) -> Option<String> {
+        self.key(name)
+    }
+
     /// Zapisuje klucz API w `.env` w katalogu danych (uprawnienia 0600) i od razu zaczyna go używać.
     /// Wartość nie trafia do `config.toml`, do grafu ani do `outbound.log`.
     pub fn set_secret(&mut self, name: &str, value: &str) -> Result<()> {

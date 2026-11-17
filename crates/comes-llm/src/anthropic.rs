@@ -59,8 +59,18 @@ impl Anthropic {
             "max_tokens": request.max_tokens,
             "messages": messages,
         });
-        if let Some(system) = &request.system {
-            body["system"] = json!(system);
+        match &request.system {
+            // Znacznik na końcu wiadomości systemowej: narzędzia i instrukcja są wspólne dla wszystkich
+            // rozmów, więc mają własny punkt odczytu, niezależny od tego, co dzieje się w wypowiedziach.
+            Some(system) if request.cache => {
+                body["system"] = json!([{"type": "text", "text": system, "cache_control": {"type": "ephemeral"}}]);
+            }
+            Some(system) => body["system"] = json!(system),
+            None => {}
+        }
+        if request.cache {
+            // Znacznik na poziomie zapytania przesuwa się sam na koniec rosnącej rozmowy.
+            body["cache_control"] = json!({"type": "ephemeral"});
         }
         if !request.tools.is_empty() {
             let tools: Vec<Value> = request
@@ -104,11 +114,15 @@ fn parse(json: &Value) -> Result<ChatResponse> {
         .collect();
     // Przy wywołaniu narzędzi bloki trzeba odesłać bez zmian, razem z blokami rozumowania.
     let raw = (!tool_calls.is_empty()).then(|| RawTurn { provider: PROVIDER, content: json!(blocks) });
+    let usage = |field: &str| json.pointer(&format!("/usage/{field}")).and_then(Value::as_u64);
+    let (written, read) = (usage("cache_creation_input_tokens"), usage("cache_read_input_tokens"));
     Ok(ChatResponse {
         text,
         model: json["model"].as_str().unwrap_or_default().to_string(),
-        input_tokens: json.pointer("/usage/input_tokens").and_then(Value::as_u64),
-        output_tokens: json.pointer("/usage/output_tokens").and_then(Value::as_u64),
+        // `input_tokens` to tylko część poza pamięcią podręczną; całe wejście jest sumą trzech pól.
+        input_tokens: usage("input_tokens").map(|rest| rest + written.unwrap_or(0) + read.unwrap_or(0)),
+        output_tokens: usage("output_tokens"),
+        cached_tokens: read,
         tool_calls,
         raw,
     })
@@ -209,6 +223,22 @@ mod tests {
                 {"role": "user", "content": "Pytanie"},
             ])
         );
+    }
+
+    #[test]
+    fn a_growing_conversation_asks_for_caching_and_counts_cached_input() {
+        let plain = provider("http://x".into(), false).body(&request());
+        assert_eq!(plain["system"], json!("Kontekst"));
+        assert!(plain.get("cache_control").is_none(), "pojedyncze zapytanie nie płaci za zapis do pamięci podręcznej");
+
+        let body = provider("http://x".into(), false).body(&ChatRequest { cache: true, ..request() });
+        assert_eq!(body["system"], json!([{"type": "text", "text": "Kontekst", "cache_control": {"type": "ephemeral"}}]));
+        assert_eq!(body["cache_control"], json!({"type": "ephemeral"}));
+
+        let answer = parse(&json!({"model": "m", "stop_reason": "end_turn", "content": [{"type": "text", "text": "ok"}],
+            "usage": {"input_tokens": 40, "cache_creation_input_tokens": 60, "cache_read_input_tokens": 3000, "output_tokens": 5}}))
+        .unwrap();
+        assert_eq!((answer.input_tokens, answer.cached_tokens, answer.output_tokens), (Some(3100), Some(3000), Some(5)));
     }
 
     #[tokio::test]

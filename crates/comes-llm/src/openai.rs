@@ -104,6 +104,7 @@ impl OpenAiCompatible {
             model: json["model"].as_str().unwrap_or(&self.model).to_string(),
             input_tokens: json.pointer("/usage/prompt_tokens").and_then(Value::as_u64),
             output_tokens: json.pointer("/usage/completion_tokens").and_then(Value::as_u64),
+            cached_tokens: json.pointer("/usage/prompt_tokens_details/cached_tokens").and_then(Value::as_u64),
             tool_calls,
             raw: None,
         })
@@ -269,7 +270,7 @@ mod tests {
              data: {\"choices\":[{\"delta\":{\"content\":\"ść\"}}]}\n\n\
              data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"a\",\"function\":{\"name\":\"models_switch\",\"arguments\":\"{\\\"model\\\":\"}}]}}]}\n\n\
              data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"claude\\\"}\"}}]}}]}\n\n\
-             data: {\"choices\":[],\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":3}}\n\n\
+             data: {\"choices\":[],\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":3,\"prompt_tokens_details\":{\"cached_tokens\":4}}}\n\n\
              data: [DONE]\n\n",
         );
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
@@ -281,7 +282,7 @@ mod tests {
         assert_eq!(pieces, ["Cze", "ść"]);
         assert_eq!(answer.text, "Cześć");
         assert_eq!(answer.tool_calls, [ToolCall { id: "a".into(), name: "models_switch".into(), arguments: json!({"model": "claude"}) }]);
-        assert_eq!((answer.input_tokens, answer.output_tokens), (Some(7), Some(3)));
+        assert_eq!((answer.input_tokens, answer.output_tokens, answer.cached_tokens), (Some(7), Some(3), Some(4)));
     }
 
     #[test]

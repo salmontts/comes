@@ -168,4 +168,8 @@ Model przejmujący tę rozmowę powinien zweryfikować poniższe kwestie technic
 
 **Dalsze poprawki (16–17.11.2026, ADR-015):** zapis ustaleń w tle, stany zadań i błędów, ochrona przed duplikatami, wycofywanie faktów, `/memory tidy`, wtyczki ładowane na żądanie (27% mniej tokenów w prostej turze), streszczenie w miejsce uciętej rozmowy, `comes doctor`.
 
-**Następny krok:** Adrian uruchamia `comes doctor` na Gemini, żeby sprawdzić ścieżki chmurowe, i testuje pamięć z szybkim modelem (`/memory model`). Odłożone: piaskownica dla wtyczek, lista modeli od dostawcy, ulepszenia okna, miernik jakości pamięci.
+**`comes doctor` na Gemini (17.11.2026):** Adrian uruchomił go na `gemini-3.5-flash-lite`; wszystkie sześć kroków przeszło (odpowiedź, wywołanie narzędzia, wynik, strumień, tryb bez rozumowania). Ścieżka Claude nadal jest niesprawdzona.
+
+**Stały początek zapytania i wtyczki MCP (17.11.2026, ADR-016):** czas i kontekst z pamięci przeszły z wiadomości systemowej do wypowiedzi użytkownika i zostają w rozmowie bez zmian, więc kolejne zapytania tylko rosną i model korzysta z pamięci podręcznej; Claude dostaje `cache_control`. Nowy rodzaj wtyczki `kind = "mcp"`: COMES jest klientem MCP (stdio, narzędzia), z pytaniem przed narzędziami, które coś zmieniają, i `/secret` na tokeny. Sprawdzone testami, pomiarem na lokalnym `qwen3.8` i na żywo z serwerem napisanym na oficjalnym SDK MCP dla Pythona.
+
+**Następny krok:** Adrian podłącza prawdziwy serwer MCP, którego chce używać, i sprawdza Claude (`comes doctor claude`), gdy będzie miał klucz. Odłożone: piaskownica dla wtyczek i serwerów MCP, MCP przez HTTP, lista modeli od dostawcy, ulepszenia okna, miernik jakości pamięci.

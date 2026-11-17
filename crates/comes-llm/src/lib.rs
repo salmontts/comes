@@ -140,6 +140,9 @@ pub struct ChatRequest {
     /// Krótkie zadanie pomocnicze (np. praca pamięci): model ma odpowiedzieć od razu, bez rozumowania.
     /// Adapter, który nie umie tego wyłączyć, ignoruje to pole.
     pub quick: bool,
+    /// Zapytanie należy do rozmowy, która będzie rosła: jego początek powtórzy się w kolejnych.
+    /// Dostawca, u którego trzeba o to poprosić, zapamiętuje wtedy przetworzony początek.
+    pub cache: bool,
 }
 
 impl ChatRequest {
@@ -157,8 +160,11 @@ pub struct ChatResponse {
     pub text: String,
     /// Model, który faktycznie odpowiedział.
     pub model: String,
+    /// Całe wejście, razem z częścią wziętą z pamięci podręcznej dostawcy.
     pub input_tokens: Option<u64>,
     pub output_tokens: Option<u64>,
+    /// Ile tokenów wejścia dostawca wziął z pamięci podręcznej. `None`, gdy tego nie podaje.
+    pub cached_tokens: Option<u64>,
     /// Niepuste, gdy model zamiast odpowiedzi prosi o wywołanie narzędzi.
     pub tool_calls: Vec<ToolCall>,
     pub raw: Option<RawTurn>,

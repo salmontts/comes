@@ -3,10 +3,12 @@
 //! Każda wtyczka to katalog z plikiem `plugin.toml` w `plugins/` w katalogu danych. Wtyczki
 //! wbudowane (`kind = "builtin"`) mają kod w tym programie, a manifest je włącza i konfiguruje.
 //! Wtyczki zewnętrzne (`kind = "external"`) to dowolne programy uruchamiane na czas wywołania narzędzia.
+//! Wtyczki MCP (`kind = "mcp"`) to serwery narzędzi w standardzie Model Context Protocol.
 //! Wtyczka wyłączona nie istnieje w kontekście modelu i nie zużywa tokenów.
 
 mod external;
 mod filesystem;
+mod mcp;
 mod memory;
 mod spacelithium;
 
@@ -24,6 +26,7 @@ use crate::Engine;
 
 pub use external::ExternalModule;
 pub use filesystem::FilesystemModule;
+pub use mcp::McpModule;
 pub use memory::{MemoryModule, CONSOLIDATE_MARK, SCOUT_MARK, TIDY_MARK};
 pub use spacelithium::SpacelithiumModule;
 
@@ -79,13 +82,29 @@ pub trait Module {
     /// Instrukcja obsługi dla modelu: czym jest wtyczka i kiedy używać jej narzędzi.
     fn instructions(&self) -> String;
     fn tools(&self) -> Vec<ToolDefinition>;
-    /// Jedna linia stanu dla użytkownika i dla modelu.
+    /// Jedna linia stanu dla użytkownika.
     fn status(&self, _engine: &Engine) -> String {
         String::new()
     }
-    /// To, co wtyczka dokłada do kontekstu przed wypowiedzią modelu, bez wywołania narzędzia.
+    /// Stan, który trafia do instrukcji dla modelu. Nie może zmieniać się w trakcie rozmowy (liczniki,
+    /// czas): każda zmiana przesuwa początek zapytania i model przetwarza całą rozmowę od nowa.
+    fn prompt_status(&self, engine: &Engine) -> String {
+        self.status(engine)
+    }
+    /// Stan, o którym model ma wiedzieć przez całą rozmowę (np. otwarte sprawy). Model dostaje go
+    /// w całości na początku rozmowy i ponownie tylko wtedy, gdy się zmienił.
+    fn standing(&self, _engine: &Engine, _ctx: &Ctx) -> Option<String> {
+        None
+    }
+    /// To, co wtyczka dobiera do jednej wypowiedzi użytkownika, bez wywołania narzędzia. Model dostaje
+    /// z tego tylko pozycje, których nie ma jeszcze we wcześniejszej części rozmowy.
     async fn briefing(&self, _engine: &Engine, _ctx: &Ctx, _query: &str, _ui: &mut dyn SessionSink) -> Option<String> {
         None
+    }
+    /// Rozruch, który może potrwać (np. start serwera narzędzi). Wołany, zanim model dostanie narzędzia
+    /// wtyczki; gdy wtyczka jest gotowa, nic nie robi.
+    async fn prepare(&self, _engine: &Engine) -> Result<(), String> {
+        Ok(())
     }
     /// Wołane po turze, w której użytkownik coś powiedział, a model odpowiedział. Praca, która trwa
     /// (np. zapytanie do modelu pamięci), wraca jako zadanie w tle, żeby użytkownik nie czekał.
@@ -139,6 +158,15 @@ pub fn clip(text: &str, max: usize) -> String {
 pub enum PluginKind {
     Builtin,
     External,
+    /// Serwer narzędzi w standardzie Model Context Protocol.
+    Mcp,
+}
+
+impl PluginKind {
+    /// Czy wtyczka uruchamia kod spoza COMES, więc wymaga zatwierdzenia przez użytkownika.
+    fn runs_foreign_code(self) -> bool {
+        matches!(self, PluginKind::External | PluginKind::Mcp)
+    }
 }
 
 /// Kiedy narzędzia wtyczki trafiają do modelu.
@@ -185,6 +213,15 @@ pub struct Manifest {
     pub timeout_s: u64,
     #[serde(default)]
     pub tools: Vec<ToolManifest>,
+    /// Wtyczki MCP: nazwy zmiennych (np. z tokenem), które serwer dostaje z `.env` COMES albo ze środowiska.
+    #[serde(default)]
+    pub env: Vec<String>,
+    /// Wtyczki MCP: kiedy pytać użytkownika przed wywołaniem narzędzia: `"writes"` (domyślnie), `"always"`, `"never"`.
+    #[serde(default)]
+    pub confirm: Option<String>,
+    /// Wtyczki MCP: jeśli niepuste, model dostaje tylko te narzędzia serwera.
+    #[serde(default)]
+    pub only: Vec<String>,
     /// Ustawienia wtyczki wbudowanej.
     #[serde(default)]
     pub config: toml::Table,
@@ -226,6 +263,23 @@ impl Manifest {
                 return Err("timeout_s musi być większy od zera".into());
             }
         }
+        if manifest.kind == PluginKind::Mcp {
+            if manifest.command.as_deref().is_none_or(|c| c.trim().is_empty()) {
+                return Err("wtyczka MCP wymaga pola command".into());
+            }
+            if !manifest.tools.is_empty() {
+                return Err("wtyczka MCP nie ma [[tools]]: narzędzia podaje serwer; do ich ograniczenia służy pole only".into());
+            }
+            if manifest.timeout_s == 0 {
+                return Err("timeout_s musi być większy od zera".into());
+            }
+            mcp::Confirm::parse(manifest.confirm.as_deref())?;
+            if let Some(bad) = manifest.env.iter().find(|name| name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')) {
+                return Err(format!("env: \"{bad}\" nie jest nazwą zmiennej (litery, cyfry i \"_\")"));
+            }
+        } else if !manifest.env.is_empty() || manifest.confirm.is_some() || !manifest.only.is_empty() {
+            return Err("pola env, confirm i only dotyczą tylko wtyczek MCP".into());
+        }
         for tool in &manifest.tools {
             if !valid_name(&tool.name, &['_']) {
                 return Err(format!("nazwa narzędzia \"{}\" może zawierać tylko małe litery, cyfry i \"_\"", tool.name));
@@ -265,8 +319,10 @@ pub struct Plugin {
     pub dir: Option<PathBuf>,
     pub state: PluginState,
     pub load: Load,
-    /// Polecenie wtyczki zewnętrznej, do pokazania użytkownikowi przed zatwierdzeniem.
+    /// Polecenie wtyczki zewnętrznej razem z argumentami, do pokazania użytkownikowi przed zatwierdzeniem.
     pub command: Option<String>,
+    /// Zmienne, które wtyczka MCP dostaje z `.env` COMES.
+    pub env: Vec<String>,
     module: Option<Box<dyn Module>>,
     /// Odcisk zawartości katalogu wtyczki zewnętrznej.
     fingerprint: Option<String>,
@@ -403,6 +459,7 @@ impl Plugins {
                 state: PluginState::Broken(problem),
                 load: Load::Always,
                 command: None,
+                env: Vec::new(),
                 module: None,
                 fingerprint: None,
             };
@@ -430,12 +487,16 @@ impl Plugins {
                     }
                     None => (None, PluginState::Broken("w programie nie ma wbudowanej wtyczki o tej nazwie".into()), None),
                 },
-                PluginKind::External => match dir.as_deref().map(fingerprint) {
+                PluginKind::External | PluginKind::Mcp => match dir.as_deref().map(fingerprint) {
                     Some(Ok(print)) => {
                         let approved = approvals.get(&manifest.name) == Some(&print);
-                        let module = ExternalModule::new(&manifest, dir.clone().unwrap_or_default());
+                        let dir = dir.clone().unwrap_or_default();
+                        let module: Box<dyn Module> = match manifest.kind {
+                            PluginKind::Mcp => Box::new(McpModule::new(&manifest, dir)),
+                            _ => Box::new(ExternalModule::new(&manifest, dir)),
+                        };
                         let state = if approved { PluginState::Enabled } else { PluginState::NeedsApproval };
-                        (Some(Box::new(module) as Box<dyn Module>), state, Some(print))
+                        (Some(module), state, Some(print))
                     }
                     Some(Err(problem)) => (None, PluginState::Broken(problem), None),
                     None => (None, PluginState::Broken("wtyczka zewnętrzna wymaga katalogu".into()), None),
@@ -453,9 +514,14 @@ impl Plugins {
             if state == PluginState::Enabled {
                 taken.extend(names);
             }
+            // Serwer MCP potrafi mieć kilkadziesiąt narzędzi, więc bez wpisu czeka na użycie.
             let load = manifest.load.unwrap_or(match (manifest.kind, manifest.name.as_str()) {
                 (PluginKind::Builtin, "memory") | (PluginKind::External, _) => Load::Always,
-                (PluginKind::Builtin, _) => Load::OnDemand,
+                (PluginKind::Builtin | PluginKind::Mcp, _) => Load::OnDemand,
+            });
+            // Użytkownik zatwierdza całe polecenie, razem z argumentami: to w nich jest np. nazwa pobieranego pakietu.
+            let command = manifest.command.as_ref().map(|command| {
+                std::iter::once(command.as_str()).chain(manifest.args.iter().map(String::as_str)).collect::<Vec<_>>().join(" ")
             });
             items.push(Plugin {
                 name: manifest.name,
@@ -464,7 +530,8 @@ impl Plugins {
                 dir,
                 state,
                 load,
-                command: manifest.command,
+                command,
+                env: manifest.env,
                 module,
                 fingerprint,
             });
@@ -547,6 +614,7 @@ impl Plugins {
             let kind = match plugin.kind {
                 Some(PluginKind::Builtin) => "wbudowana",
                 Some(PluginKind::External) => "zewnętrzna",
+                Some(PluginKind::Mcp) => "MCP",
                 None => "nieznana",
             };
             let on_demand = if plugin.load == Load::OnDemand && plugin.state == PluginState::Enabled { ", na żądanie" } else { "" };
@@ -571,12 +639,23 @@ impl Plugins {
 
     /// Pytanie do użytkownika, jeśli włączenie tej wtyczki oznacza zgodę na uruchamianie obcego kodu.
     pub fn approval_question(&self, name: &str) -> Option<String> {
-        let plugin = self.items.iter().find(|p| p.name == name && p.kind == Some(PluginKind::External))?;
+        let plugin = self.items.iter().find(|p| p.name == name && p.kind.is_some_and(PluginKind::runs_foreign_code))?;
+        let command = plugin.command.as_deref().unwrap_or("?");
+        let dir = plugin.dir.as_deref().map(|d| d.display().to_string()).unwrap_or_default();
+        if plugin.kind == Some(PluginKind::Mcp) {
+            let env = match plugin.env.is_empty() {
+                true => String::new(),
+                false => format!(" Serwer dostanie zmienne: {}.", plugin.env.join(", ")),
+            };
+            return Some(format!(
+                "Włączyć wtyczkę MCP \"{}\"? Uruchomi serwer narzędzi poleceniem \"{command}\" z katalogu {dir} z Twoimi uprawnieniami \
+                 i będzie go trzymać do końca rozmowy. Opisy narzędzi, które poda serwer, trafią do modelu.{env}",
+                plugin.name
+            ));
+        }
         Some(format!(
-            "Włączyć wtyczkę zewnętrzną \"{}\"? Będzie uruchamiać polecenie \"{}\" z katalogu {} z Twoimi uprawnieniami.",
-            plugin.name,
-            plugin.command.as_deref().unwrap_or("?"),
-            plugin.dir.as_deref().map(|d| d.display().to_string()).unwrap_or_default()
+            "Włączyć wtyczkę zewnętrzną \"{}\"? Będzie uruchamiać polecenie \"{command}\" z katalogu {dir} z Twoimi uprawnieniami.",
+            plugin.name
         ))
     }
 
@@ -589,7 +668,7 @@ impl Plugins {
             return Err(format!("Wtyczka \"{name}\" nie działa: {problem}"));
         }
         match plugin.kind {
-            Some(PluginKind::External) => {
+            Some(PluginKind::External | PluginKind::Mcp) => {
                 let mut approvals = self.approvals();
                 match (on, &plugin.fingerprint) {
                     (true, Some(print)) => approvals.insert(name.to_string(), print.clone()),
@@ -658,6 +737,57 @@ pub(crate) mod testing {
             self.asked.push(prompt.to_string());
             self.secret.clone()
         }
+    }
+
+    /// Atrapa serwera MCP w powłoce: wita się, podaje listę narzędzi w dwóch częściach i odpowiada na wywołania.
+    /// Po drodze robi to, co robią prawdziwe serwery: pisze na wyjście zwykły tekst, wysyła powiadomienia
+    /// i sama pyta klienta (`ping`).
+    #[cfg(unix)]
+    pub const MCP_SERVER: &str = r#"#!/bin/sh
+echo "atrapa startuje" >&2
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      echo 'to nie jest JSON'
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"atrapa","version":"1"},"instructions":"Notatki trzymaj krótkie."}}\n' "$id" ;;
+    *'"method":"tools/list"'*)
+      case "$line" in
+        *'"cursor":"dalej"'*)
+          printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"usun.wszystko","description":"Usuwa notatki","inputSchema":{"type":"object","properties":{}}}]}}\n' "$id" ;;
+        *)
+          printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"czytaj","description":"Czyta notatkę","inputSchema":{"$schema":"http://json-schema.org/draft-07/schema#","type":"object","properties":{"tytul":{"type":"string"}},"required":["tytul"]},"annotations":{"readOnlyHint":true}},{"name":"zapisz","description":"Zapisuje notatkę","inputSchema":{"type":"object","properties":{"tresc":{"type":"string"}}}}],"nextCursor":"dalej"}}\n' "$id" ;;
+      esac ;;
+    *'"method":"tools/call"'*)
+      case "$line" in
+        *'"name":"czytaj"'*)
+          printf '{"jsonrpc":"2.0","method":"notifications/message","params":{"level":"info","data":"czytam"}}\n'
+          printf '{"jsonrpc":"2.0","id":"srv-1","method":"ping"}\n'
+          IFS= read -r pong
+          printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"notatka (token: %s, obcy: %s)"},{"type":"image","data":"xx","mimeType":"image/png"}]}}\n' "$id" "${NOTES_TOKEN:-brak}" "${COMES_MCP_TEST_FOREIGN:-brak}" ;;
+        *'"tresc":"zawies"'*) sleep 30 ;;
+        *'"tresc":"zle"'*)
+          printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"dysk pełny"}],"isError":true}}\n' "$id" ;;
+        *'"name":"zapisz"'*)
+          printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[],"structuredContent":{"zapisano":true}}}\n' "$id" ;;
+        *)
+          printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32602,"message":"Unknown tool"}}\n' "$id" ;;
+      esac ;;
+  esac
+done
+"#;
+
+    /// Katalog wtyczki MCP z atrapą serwera.
+    #[cfg(unix)]
+    pub fn mcp_plugin(home: &Path, name: &str, manifest_extra: &str) -> PathBuf {
+        let dir = home.join("plugins").join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        let manifest = format!(
+            "name = \"{name}\"\nkind = \"mcp\"\ndescription = \"Notatki użytkownika.\"\ncommand = \"sh\"\nargs = [\"serwer.sh\"]\n{manifest_extra}\n"
+        );
+        std::fs::write(dir.join("plugin.toml"), manifest).unwrap();
+        std::fs::write(dir.join("serwer.sh"), MCP_SERVER).unwrap();
+        dir
     }
 }
 
@@ -792,6 +922,106 @@ mod tests {
         // Usunięcie katalogu i przeładowanie: wtyczka znika.
         std::fs::remove_dir_all(&dir).unwrap();
         assert!(plugins.reload().contains("usunięta: echo"));
+    }
+
+    #[test]
+    fn mcp_manifest_is_checked() {
+        for (text, problem) in [
+            ("name = \"a\"\nkind = \"mcp\"\n", "wtyczka MCP wymaga pola command"),
+            ("name = \"a\"\nkind = \"mcp\"\ncommand = \"x\"\nconfirm = \"czasem\"\n", "dozwolone są"),
+            ("name = \"a\"\nkind = \"mcp\"\ncommand = \"x\"\nenv = [\"MOJ TOKEN\"]\n", "nie jest nazwą zmiennej"),
+            ("name = \"a\"\nkind = \"mcp\"\ncommand = \"x\"\n[[tools]]\nname = \"t\"\ndescription = \"d\"\n", "narzędzia podaje serwer"),
+            ("name = \"a\"\nkind = \"builtin\"\nonly = [\"t\"]\n", "dotyczą tylko wtyczek MCP"),
+        ] {
+            let found = Manifest::parse(text).unwrap_err();
+            assert!(found.contains(problem), "{found}");
+        }
+        let manifest = Manifest::parse("name = \"a\"\nkind = \"mcp\"\ncommand = \"npx\"\nargs = [\"-y\", \"pakiet\"]\nconfirm = \"never\"\n").unwrap();
+        assert_eq!((manifest.kind, manifest.args.len(), manifest.timeout_s), (PluginKind::Mcp, 2, 30));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn mcp_plugin_starts_a_tool_server_and_calls_its_tools() {
+        let home = tempfile::tempdir().unwrap();
+        let mut engine = Engine::open(home.path()).unwrap();
+        testing::mcp_plugin(home.path(), "notatki", "env = [\"NOTES_TOKEN\"]\ntimeout_s = 2");
+        let mut plugins = Plugins::load(env(home.path()), Vec::new());
+
+        // Serwer to obcy kod, więc bez zgody użytkownika nie ruszy. Zgoda dotyczy całego polecenia i zmiennych.
+        let question = plugins.approval_question("notatki").unwrap();
+        assert!(question.contains("wtyczkę MCP") && question.contains("\"sh serwer.sh\"") && question.contains("NOTES_TOKEN"), "{question}");
+        assert!(plugins.enabled("notatki").is_none());
+        plugins.set_enabled("notatki", true).unwrap();
+        assert!(plugins.list().contains("- notatki [MCP, włączona, na żądanie]: Notatki użytkownika. Polecenie: sh serwer.sh."), "{}", plugins.list());
+        let module = plugins.enabled("notatki").unwrap();
+        assert!(module.tools().is_empty(), "przed startem serwera wtyczka nie zna narzędzi");
+        assert_eq!(module.status(&engine), "MCP, serwer ruszy przy pierwszym użyciu");
+
+        // Serwer dostaje tylko zmienne wymienione w manifeście; brakującą trzeba najpierw wpisać.
+        let missing = module.prepare(&engine).await.unwrap_err();
+        assert!(missing.contains("/secret NOTES_TOKEN"), "{missing}");
+        engine.set_secret("NOTES_TOKEN", "t-123").unwrap();
+        std::env::set_var("COMES_MCP_TEST_FOREIGN", "nie-dla-serwera");
+        module.prepare(&engine).await.unwrap();
+        std::env::remove_var("COMES_MCP_TEST_FOREIGN");
+
+        // Narzędzia z obu części listy, pod nazwami z przedrostkiem wtyczki.
+        let tools = module.tools();
+        let names: Vec<&str> = tools.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(names, ["notatki__czytaj", "notatki__zapisz", "notatki__usun_wszystko"]);
+        assert_eq!(tools[0].parameters, json!({"type": "object", "properties": {"tytul": {"type": "string"}}, "required": ["tytul"]}));
+        assert_eq!(module.instructions(), "Notatki użytkownika. Od autora serwera: Notatki trzymaj krótkie.");
+        assert_eq!(module.status(&engine), "MCP, serwer działa, narzędzi: 3");
+        assert!(plugins.owner_of("notatki__zapisz").is_some_and(|m| m.name() == "notatki"));
+
+        // Odczyt idzie bez pytania. Po drodze serwer wysyła powiadomienie i własne pytanie; to nie są odpowiedzi.
+        let mut ui = Ui::default();
+        let ctx = Ctx::default();
+        let read = module.call(&mut engine, &mut ui, &ctx, "notatki__czytaj", &json!({"tytul": "plan"})).await.unwrap();
+        assert_eq!(read, "notatka (token: t-123, obcy: brak)\n[pominięto treść typu image: COMES przekazuje modelowi tylko tekst]");
+        assert!(ui.asked.is_empty());
+
+        // Narzędzie, którego serwer nie oznaczył jako tylko do odczytu, wymaga zgody przy każdym wywołaniu.
+        let refused = module.call(&mut engine, &mut ui, &ctx, "notatki__zapisz", &json!({"tresc": "x"})).await.unwrap_err();
+        assert!(refused.contains("nie zgodził się") && ui.asked[0].contains("\"notatki\" chce wywołać narzędzie zapisz"), "{:?}", ui.asked);
+        ui.confirm = true;
+        assert_eq!(module.call(&mut engine, &mut ui, &ctx, "notatki__zapisz", &json!({"tresc": "ok"})).await.unwrap(), "{\"zapisano\":true}");
+        assert_eq!(module.call(&mut engine, &mut ui, &ctx, "notatki__zapisz", &json!({"tresc": "zle"})).await.unwrap_err(), "dysk pełny");
+        assert!(module.call(&mut engine, &mut ui, &ctx, "notatki__nie_ma", &json!({})).await.unwrap_err().contains("nie ma narzędzia"));
+
+        // Serwer, który się zawiesił, jest zatrzymywany, a następne wywołanie uruchamia go od nowa.
+        let started = std::time::Instant::now();
+        let hung = module.call(&mut engine, &mut ui, &ctx, "notatki__zapisz", &json!({"tresc": "zawies"})).await.unwrap_err();
+        assert!(hung.contains("2 s") && started.elapsed().as_secs() < 10, "{hung}");
+        assert_eq!(module.status(&engine), "MCP, serwer ruszy przy pierwszym użyciu");
+        assert!(module.call(&mut engine, &mut ui, &ctx, "notatki__czytaj", &json!({"tytul": "plan"})).await.unwrap().starts_with("notatka"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn mcp_plugin_can_limit_tools_skip_questions_and_reports_a_server_that_does_not_start() {
+        let home = tempfile::tempdir().unwrap();
+        let mut engine = Engine::open(home.path()).unwrap();
+        testing::mcp_plugin(home.path(), "notatki", "only = [\"zapisz\"]\nconfirm = \"never\"\nload = \"always\"");
+        let broken = testing::mcp_plugin(home.path(), "zepsuty", "");
+        std::fs::write(broken.join("serwer.sh"), "#!/bin/sh\necho 'brak biblioteki' >&2\nexit 1\n").unwrap();
+        let mut plugins = Plugins::load(env(home.path()), Vec::new());
+        plugins.set_enabled("notatki", true).unwrap();
+        plugins.set_enabled("zepsuty", true).unwrap();
+
+        let module = plugins.enabled("notatki").unwrap();
+        assert!(plugins.loaded(&[]).any(|m| m.name() == "notatki"), "load = \"always\" działa także dla MCP");
+        module.prepare(&engine).await.unwrap();
+        assert_eq!(module.tools().iter().map(|t| t.name.clone()).collect::<Vec<_>>(), ["notatki__zapisz"]);
+        let mut ui = Ui::default();
+        assert!(module.call(&mut engine, &mut ui, &Ctx::default(), "notatki__zapisz", &json!({"tresc": "ok"})).await.is_ok());
+        assert!(ui.asked.is_empty(), "confirm = \"never\" wyłącza pytania");
+
+        let dead = plugins.enabled("zepsuty").unwrap();
+        let problem = dead.prepare(&engine).await.unwrap_err();
+        assert!(problem.starts_with("Wtyczka zepsuty: serwer ") && problem.contains("brak biblioteki"), "{problem}");
+        assert!(dead.status(&engine).starts_with("MCP, serwer nie działa"));
     }
 
     #[cfg(unix)]

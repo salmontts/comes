@@ -723,6 +723,29 @@ impl Module for MemoryModule {
         format!("węzłów: {}, rozmów: {sessions}, model pamięci: {}", Self::nodes(engine).len(), engine.config().memory_model())
     }
 
+    /// Liczniki zmieniają się po każdej turze, więc do instrukcji dla modelu nie trafiają.
+    fn prompt_status(&self, _engine: &Engine) -> String {
+        String::new()
+    }
+
+    /// Otwarte zadania i błędy. Model dostaje tę listę na początku rozmowy i potem po każdej jej zmianie.
+    fn standing(&self, engine: &Engine, _ctx: &Ctx) -> Option<String> {
+        let open = Self::open_items(engine);
+        if open.is_empty() {
+            // Gdy wszystko jest zamknięte, model też musi to dostać: wcześniejsza lista została w rozmowie.
+            let any = Self::nodes(engine).iter().any(Self::is_trackable);
+            return any.then(|| "Otwarte zadania i błędy: brak, wszystkie są zamknięte.".to_string());
+        }
+        let mut text = String::from("Otwarte zadania i błędy (zamknięcie: memory_update ze status=done):\n");
+        let lines: Vec<String> =
+            open.iter().take(OPEN_ITEMS).map(|n| format!("- [{}] {} · {}", n.kind, n.name, clock::short_date(n.updated_at))).collect();
+        text.push_str(&lines.join("\n"));
+        if open.len() > OPEN_ITEMS {
+            text.push_str(&format!("\n(i jeszcze {}; pełna lista: memory_search)", open.len() - OPEN_ITEMS));
+        }
+        Some(text)
+    }
+
     async fn briefing(&self, engine: &Engine, ctx: &Ctx, query: &str, ui: &mut dyn SessionSink) -> Option<String> {
         let now = clock::now();
         let recall = Self::recall(engine, ctx, query, now, ui).await;
@@ -732,7 +755,7 @@ impl Module for MemoryModule {
             return Some("Pamięć jest pusta.".into());
         }
         let how = if recall.by_model { "wybrał model pamięci" } else { "wyszukiwanie po słowach" };
-        let mut text = format!("Z pamięci do ostatniej wypowiedzi ({how}):\n");
+        let mut text = format!("Z pamięci do tej wypowiedzi ({how}):\n");
         text.push_str(&if recall.facts.is_empty() { "Żaden fakt nie pasuje.".to_string() } else { recall.facts });
         if !recall.sessions.is_empty() {
             text.push_str("\n\nPowiązane wcześniejsze rozmowy:\n");
@@ -741,16 +764,6 @@ impl Module for MemoryModule {
         if !recent.is_empty() {
             text.push_str("\n\nOstatnie rozmowy (cały zapis: memory_timeline):\n");
             text.push_str(&recent.iter().map(|s| Self::session_line(s, now)).collect::<Vec<_>>().join("\n"));
-        }
-        let open = Self::open_items(engine);
-        if !open.is_empty() {
-            text.push_str("\n\nOtwarte zadania i błędy (zamknięcie: memory_update ze status=done):\n");
-            let lines: Vec<String> =
-                open.iter().take(OPEN_ITEMS).map(|n| format!("- [{}] {} · {}", n.kind, n.name, clock::short_date(n.updated_at))).collect();
-            text.push_str(&lines.join("\n"));
-            if open.len() > OPEN_ITEMS {
-                text.push_str(&format!("\n(i jeszcze {}; pełna lista: memory_search)", open.len() - OPEN_ITEMS));
-            }
         }
         if !map.is_empty() {
             text.push_str(&format!("\n\nObszary pamięci: {map}"));

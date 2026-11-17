@@ -317,6 +317,45 @@ Metryki mierzone od Etapu 1 (RSS w spoczynku, czas startu, latencja decyzji Syst
 
 **Odłożone z listy propozycji:** piaskownica dla wtyczek zewnętrznych (a z nią narzędzie do uruchamiania poleceń), lista modeli pobierana od dostawcy, Shift+Enter i tabele w oknie, pamiętanie połamanych linii, miernik jakości pamięci, usunięcie `comes-system1`.
 
+## ADR-016: Stały początek zapytania i wtyczki MCP
+
+**Źródło:** dwie pierwsze propozycje po `comes doctor` na Gemini, przyjęte przez Adriana 17.11.2026 („oba lecisz”).
+
+### Stały początek zapytania
+
+**Problem:** bieżący czas (z minutami) i kontekst dobrany przez pamięć były doklejane na końcu wiadomości systemowej. Ta wiadomość stoi przed opisami narzędzi i całą historią, więc każda tura zmieniała wczesny fragment zapytania. Pomiar na Ollamie 0.40 z `qwen3.8`: zapytanie, które jest poprzednim z dopisanym końcem, przetwarza się w około 0,6 s; zmiana w jego środku kosztuje ponowne przetworzenie (22–27 s dla około 4,2 tys. tokenów). Usuwanie z historii czegoś, co model dostał wcześniej, też psuje pamięć podręczną. Działa tylko zapytanie, które wyłącznie rośnie.
+
+**Decyzja:**
+- W wiadomości systemowej nie ma niczego, co zmienia się w trakcie rozmowy: ani czasu, ani liczników (`Module::prompt_status`; pamięć nie podaje tam liczby węzłów), ani streszczenia.
+- Czas i kontekst wtyczek idą na początku wypowiedzi użytkownika, w bloku `<kontekst>`. Są zapisane w tej wypowiedzi (`Utterance.at`, `context`, `standing`) i w kolejnych turach wysyłane bez zmian. Wiadomość systemowa mówi modelowi, czym jest ten blok.
+- Blok podaje tylko nowe pozycje: z tego, co dobrała pamięć, odpada to, co model ma już w widocznej części rozmowy. Samotna linia „Etykieta: treść” (mapa obszarów pamięci) liczy się po etykiecie, żeby nie wracała po każdej zmianie licznika.
+- `Module::standing`: stan, który model ma znać przez całą rozmowę (otwarte zadania i błędy). Idzie w całości na początku i ponownie tylko po zmianie; gdy wszystko jest zamknięte, model dostaje to wprost.
+- Okno historii (`history_messages`) przesuwa się skokami o połowę, a nie co turę. Streszczenie wcześniejszej części stoi na początku historii, a nie w wiadomości systemowej, i jest pobierane raz na skok dla każdego modelu.
+- Claude: zapytania rozmowy (`ChatRequest.cache`) mają `cache_control` na wiadomości systemowej i na poziomie zapytania (znacznik przesuwa się sam na koniec rozmowy). Zapytania modelu pamięci i `comes doctor` go nie mają, bo nie powtarzają się w tej postaci. Ollama i Gemini zapamiętują początek same.
+- `ChatResponse.cached_tokens` (Ollama: `prompt_tokens_details.cached_tokens`, Gemini: `cachedContentTokenCount`, Claude: `cache_read_input_tokens`) jest pokazywany pod odpowiedzią. U Claude `input_tokens` to suma trzech pól, bo samo pole API liczy tylko część spoza pamięci podręcznej.
+
+**Pomiar:** ten sam scenariusz w obu układach na `qwen3.8` (Ollama 0.40): około 5,3 tys. tokenów instrukcji i 20 narzędzi, sześć tur ze stałymi odpowiedziami, a między turami zapytanie modelu pamięci do tego samego modelu. Liczony jest tylko czas przetwarzania wejścia. Pierwsza tura jest w obu układach zimna (20–33 s). Stary układ w turach 2–6: 20,8; 3,8; 4,7; 6,2 i 6,9 s, razem 42,4 s, i rośnie z długością rozmowy. Nowy: 1,9 s w każdej z tych tur, razem 9,4 s.
+
+W prawdziwej rozmowie z siedmiu tur na nowej wersji z pamięci podręcznej przyszło od 64% (druga tura) do 98% (szósta) wejścia; od trzeciej tury zawsze ponad 84%. Czasy całych tur przed zmianą i po niej nie nadają się do porównania, bo zależą głównie od długości odpowiedzi i liczby wywołań narzędzi, które były różne.
+
+### Wtyczki MCP
+
+**Decyzja:** nowy rodzaj wtyczki `kind = "mcp"`. COMES jest klientem Model Context Protocol, dzięki czemu `plugins/` dostaje gotowe serwery narzędzi zamiast pisanych od zera wtyczek.
+- Manifest: `command`, `args`, `env`, `confirm`, `only`, `timeout_s`, `load`. Bez `[[tools]]`: narzędzia podaje serwer.
+- Transport stdio: JSON-RPC 2.0, jedna wiadomość na linię. Kolejność: `initialize` (COMES zgłasza wersję `2025-06-18` i brak własnych możliwości), `notifications/initialized`, `tools/list` z kolejnymi stronami, `tools/call`. Na pytanie serwera `ping` COMES odpowiada, na inne zwraca „Method not found”. Linie, które nie są JSON-em, są pomijane; ostatnie linie wyjścia błędów serwera trafiają do komunikatu o awarii.
+- Cykl życia: serwer startuje przy pierwszym użyciu (`Module::prepare`, wołane przez `plugins_use` i przed każdą wypowiedzią dla wtyczek ładowanych zawsze) i działa do końca rozmowy. Serwer, który się zawiesił albo zakończył, jest zatrzymywany, a następne wywołanie uruchamia go od nowa. Nieudany start jest zgłaszany raz; ponowna próba po `/plugins reload`, `enable` albo `disable`.
+- Nazwy narzędzi dla modelu: `<wtyczka>__<narzędzie>`, z niedozwolonymi znakami zamienionymi na `_`, do 64 znaków. Ze schematu argumentów znika pole `$schema`, którego część dostawców nie przyjmuje.
+- Wynik: tekst i tekst zasobów; obraz i inne typy są zastępowane adnotacją; `structuredContent`, gdy nie ma tekstu; `isError` wraca do modelu jako błąd.
+- Bezpieczeństwo: to samo zatwierdzanie co dla wtyczek zewnętrznych (odcisk katalogu), z pytaniem, które pokazuje całe polecenie i nazwy przekazywanych zmiennych. Domyślnie na żądanie. `confirm = "writes"` (domyślne) pyta przed każdym narzędziem, którego serwer nie oznaczył `readOnlyHint`. Środowisko serwera jest czyste, a sekrety dostaje tylko z listy `env` (z `.env`, wpisane komendą `/secret`, albo ze środowiska). Instrukcje serwera i opisy narzędzi są przycinane (1500 i 1000 znaków). Zatwierdzenie nie obejmuje pakietu pobieranego przy starcie (`npx -y`, `uvx`); dokumentacja zaleca podawanie wersji.
+
+**Nie obsługiwane:** transport HTTP, OAuth, zasoby, prompty, sampling, elicitation, roots, powiadomienia o zmianie listy narzędzi (lista jest czytana przy starcie; przeładowanie wtyczek uruchamia serwer od nowa).
+
+### Weryfikacja
+
+**Zweryfikowane:** 150 testów, w tym test, że kolejne zapytania rozmowy (także z narzędziami i pracą pamięci w tle) zaczynają się co do znaku tak jak poprzednie, oraz atrapa serwera MCP w powłoce (lista w dwóch częściach, powiadomienia, pytanie serwera, zawieszenie, błąd, brak zmiennej). Na żywo z lokalnym `qwen3.8`: serwer notatek napisany na oficjalnym SDK MCP dla Pythona (2.3.0, ze środowiska Hermesa, nic nie było pobierane). Model sam włączył wtyczkę, wywołał dwa narzędzia odczytu bez pytania, a przed narzędziem zapisu COMES poprosił o zgodę.
+
+**Nie zweryfikowane:** pamięć podręczna u Claude (brak klucza) i u Gemini (sprawdzi Adrian; liczba pojawi się pod odpowiedzią); serwery MCP w Node i Go (na maszynie nie ma Node).
+
 ---
 
 ## Porządek

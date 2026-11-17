@@ -22,9 +22,9 @@ impl SessionSink for Printer {
                 }
             }
             Event::ToolUse { author, tool, args } => println!("  ⚙ {author}: {tool}({args})"),
-            Event::Reply { author, text, model, cloud, input_tokens, output_tokens, elapsed } => {
+            Event::Reply { author, text, model, cloud, input_tokens, output_tokens, cached_tokens, elapsed } => {
                 println!("[{author}] {}", text.trim());
-                println!("  ({})", reply_meta(&model, cloud, input_tokens, output_tokens, elapsed));
+                println!("  ({})", reply_meta(&model, cloud, input_tokens, output_tokens, cached_tokens, elapsed));
             }
             Event::Error { author: Some(author), message } => println!("! [{author}] {message}"),
             Event::Error { author: None, message } => println!("! {message}"),
@@ -68,9 +68,18 @@ impl SessionSink for Printer {
     }
 }
 
-pub fn reply_meta(model: &str, cloud: bool, input: Option<u64>, output: Option<u64>, elapsed: std::time::Duration) -> String {
+pub fn reply_meta(
+    model: &str,
+    cloud: bool,
+    input: Option<u64>,
+    output: Option<u64>,
+    cached: Option<u64>,
+    elapsed: std::time::Duration,
+) -> String {
+    // Część wejścia wzięta z pamięci podręcznej dostawcy kosztuje ułamek ceny, więc warto ją widzieć.
+    let cached = cached.filter(|c| *c > 0).map(|c| format!(" (z pamięci podręcznej: {c})")).unwrap_or_default();
     let tokens = match (input, output) {
-        (Some(i), Some(o)) => format!(", tokeny: {i} + {o}"),
+        (Some(i), Some(o)) => format!(", tokeny: {i}{cached} + {o}"),
         _ => String::new(),
     };
     let place = if cloud { "chmura" } else { "lokalnie" };

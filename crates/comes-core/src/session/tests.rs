@@ -166,6 +166,17 @@ impl Fixture {
     }
 }
 
+/// Wypowiedź użytkownika bez bloku kontekstu, który dokleja program.
+fn said(text: &str) -> &str {
+    text.rsplit_once("</kontekst>\n\n").map_or(text, |(_, rest)| rest)
+}
+
+/// Blok kontekstu doklejony do bieżącej wypowiedzi użytkownika.
+fn context(request: &ChatRequest) -> String {
+    let block = request.user.rsplit_once("<kontekst>\n").and_then(|(_, rest)| rest.split_once("\n</kontekst>"));
+    block.map(|(block, _)| block.to_string()).unwrap_or_default()
+}
+
 fn replies(events: &[Event]) -> Vec<&str> {
     events.iter().filter_map(|e| if let Event::Reply { text, .. } = e { Some(text.as_str()) } else { None }).collect()
 }
@@ -202,14 +213,17 @@ async fn model_knows_it_is_comes_and_sees_its_models_plugins_and_tools() {
         "- claude: claude-opus-5-5 (anthropic, chmura), brak klucza API (ANTHROPIC_API_KEY)",
         "[model pamięci]",
         "odpowiadasz jako \"local\"",
-        "Wtyczka memory (węzłów: 1, rozmów: 1, model pamięci: local)",
+        "Wtyczka memory: ",
         "Wtyczki, które czekają na użycie.",
         "- filesystem: Pliki:",
         "- spacelithium: Eksport grafu pamięci",
-        "Teraz jest 20",
+        "może zaczynać się blokiem <kontekst>",
     ] {
         assert!(system.contains(expected), "brak „{expected}” w:\n{system}");
     }
+    // Nic, co zmienia się z tury na turę, nie stoi w wiadomości systemowej: czas idzie w wypowiedzi.
+    assert!(!system.contains("Teraz jest") && !system.contains("węzłów:"), "{system}");
+    assert!(request.user.starts_with("<kontekst>\nCzas: 20") && request.user.ends_with("</kontekst>\n\njakie mam modele do dyspozycji"), "{}", request.user);
     let names: Vec<&str> = request.tools.iter().map(|t| t.name.as_str()).collect();
     for tool in ["models_list", "models_configure", "window_split", "plugins_use", "plugins_toggle", "comes_manual", "memory_timeline", "memory_update"] {
         assert!(names.contains(&tool), "{names:?}");
@@ -279,7 +293,7 @@ async fn switching_keeps_the_conversation_and_tool_results_while_new_starts_a_fr
     assert!(started.contains("Nowa rozmowa z local") && started.contains("Poprzednia jest zapisana jako #1"), "{started}");
     f.say("Trzecie pytanie").await;
     let request = f.last_request();
-    assert!(request.history.is_empty() && request.user == "Trzecie pytanie");
+    assert!(request.history.is_empty() && said(&request.user) == "Trzecie pytanie");
     assert_eq!(f.engine.sessions().list(10).unwrap().len(), 2, "stara rozmowa została w dzienniku obok nowej");
     assert!(error(&f.say("/model gpt").await).contains("claude, local"));
 }
@@ -384,7 +398,7 @@ async fn group_members_answer_in_turn_and_see_who_said_what() {
     assert!(notice(&f.say("/group borys local").await).contains("borys + local"));
     assert_eq!(replies(&f.say("Jak nazwać projekt?").await), ["borys#1", "local#1"]);
     let second = f.last_request();
-    assert_eq!(second.user, "<message from=\"Adrian\">Jak nazwać projekt?</message>\n<message from=\"borys\">borys#1</message>");
+    assert_eq!(said(&second.user), "<message from=\"Adrian\">Jak nazwać projekt?</message>\n<message from=\"borys\">borys#1</message>");
     assert!(second.system.unwrap().contains("inne modele: borys"));
 
     f.say("@borys a krócej?").await;
@@ -536,10 +550,11 @@ async fn memory_briefs_the_model_by_keywords_when_the_scout_is_off() {
     f.plan(call("memory_expand", json!({"name": "COMES"})));
     f.say("W czym jest napisany COMES?").await;
     let request = f.last_request();
-    let system = request.system.unwrap();
-    assert!(system.contains("Z pamięci do ostatniej wypowiedzi (wyszukiwanie po słowach)"), "{system}");
-    assert!(system.contains("Obszary pamięci: COMES (Entity, powiązań: 2)"), "{system}");
-    assert!(system.contains("COMES (Entity) -[written_in]-> Rust"), "{system}");
+    let brief = context(&request);
+    assert!(brief.contains("Z pamięci do tej wypowiedzi (wyszukiwanie po słowach)"), "{brief}");
+    assert!(brief.contains("Obszary pamięci: COMES (Entity, powiązań: 2)"), "{brief}");
+    assert!(brief.contains("COMES (Entity) -[written_in]-> Rust"), "{brief}");
+    assert!(!request.system.unwrap().contains("written_in"), "pamięć nie stoi w wiadomości systemowej");
     let expanded = &request.followup[1].tool_results[0].content;
     assert!(expanded.contains("written_in") && expanded.contains("builds") && expanded.contains("zmiana: 20"), "{expanded}");
     assert!(f.memory_calls().is_empty(), "wyłączony model pamięci nie jest wołany");
@@ -587,9 +602,9 @@ async fn scout_picks_memories_by_meaning_and_time_not_by_shared_words() {
     assert!(!scout.user.contains("(dzisiaj)"), "bieżąca rozmowa nie jest w spisie:\n{}", scout.user);
 
     // Do modelu rozmowy trafia to, co wskazał model pamięci: fakt i wyciąg z wczorajszej rozmowy.
-    let system = f.last_request().system.unwrap();
+    let system = context(&f.last_request());
     for expected in [
-        "Z pamięci do ostatniej wypowiedzi (wybrał model pamięci)",
+        "Z pamięci do tej wypowiedzi (wybrał model pamięci)",
         "COMES (Project) -[has_bug]-> Zawijanie tekstu w konsoli (Bug)",
         "Powiązane wcześniejsze rozmowy:",
         &format!("Rozmowa #{yesterday} · "),
@@ -604,9 +619,11 @@ async fn scout_picks_memories_by_meaning_and_time_not_by_shared_words() {
     // Gdy model pamięci odpowie bzdurą, pamięć działa dalej na słowach: bez tego faktu, ale z listą rozmów.
     f.script.lock().unwrap().scout.push_back("nie wiem".into());
     f.say(question).await;
-    let system = f.last_request().system.unwrap();
-    assert!(system.contains("(wyszukiwanie po słowach)") && !system.contains("has_bug"), "{system}");
-    assert!(system.contains(&format!("#{yesterday} · ")) && !system.contains("Powiązane wcześniejsze rozmowy"));
+    let request = f.last_request();
+    let fresh = context(&request);
+    assert!(!fresh.contains("has_bug") && !fresh.contains("Powiązane wcześniejsze rozmowy"), "{fresh}");
+    // Lista ostatnich rozmów poszła w pierwszej turze i jest w historii; drugi raz nie idzie.
+    assert!(!fresh.contains("Ostatnie rozmowy") && request.history[0].content.contains(&format!("#{yesterday} · ")), "{fresh}");
 }
 
 #[tokio::test]
@@ -621,8 +638,8 @@ async fn scout_is_skipped_for_empty_memory_and_gives_up_after_its_timeout() {
     let started = Instant::now();
     assert_eq!(replies(&f.say("W czym jest napisany COMES?").await).len(), 1, "rozmowa nie czeka na pamięć w nieskończoność");
     assert!(started.elapsed() < Duration::from_secs(5));
-    let system = f.last_request().system.unwrap();
-    assert!(system.contains("(wyszukiwanie po słowach)") && system.contains("written_in"), "{system}");
+    let brief = context(&f.last_request());
+    assert!(brief.contains("(wyszukiwanie po słowach)") && brief.contains("written_in"), "{brief}");
 }
 
 #[tokio::test]
@@ -728,14 +745,14 @@ async fn retry_resends_the_last_message_after_an_error_without_duplicating_it() 
     assert!(matches!(&events[0], Event::Retry { text } if text == "Pytanie A"), "{events:?}");
     assert_eq!(replies(&events), ["local#2"]);
     let request = f.last_request();
-    assert!(request.history.is_empty() && request.user == "Pytanie A", "pytanie jest w rozmowie raz: {request:?}");
+    assert!(request.history.is_empty() && said(&request.user) == "Pytanie A", "pytanie jest w rozmowie raz: {request:?}");
     let saved = f.engine.sessions().get(1).unwrap().unwrap();
     assert_eq!((saved.info.messages, saved.transcript.matches("Pytanie A").count()), (2, 1));
 
     // Ponowienie po udanej odpowiedzi też działa: stara odpowiedź znika, przychodzi nowa.
     for alias in ["/ponow", "/powtorz"] {
         assert_eq!(replies(&f.say(alias).await).len(), 1);
-        assert_eq!(f.last_request().user, "Pytanie A");
+        assert_eq!(said(&f.last_request().user), "Pytanie A");
         assert_eq!(f.engine.sessions().get(1).unwrap().unwrap().info.messages, 2);
     }
 }
@@ -756,8 +773,8 @@ async fn retry_works_after_the_answer_was_cancelled() {
     assert!(matches!(&events[0], Event::Retry { text } if text == "Pytanie B"));
     assert_eq!(replies(&events).len(), 1);
     let request = f.last_request();
-    assert_eq!(request.user, "Pytanie B");
-    assert_eq!(request.history, [ChatMessage::user("Pytanie A"), ChatMessage::assistant("local#1")]);
+    assert_eq!(said(&request.user), "Pytanie B");
+    assert_eq!((said(&request.history[0].content), request.history[1].content.as_str(), request.history.len()), ("Pytanie A", "local#1", 2));
 }
 
 #[tokio::test]
@@ -882,6 +899,46 @@ async fn model_works_with_files_through_the_filesystem_plugin() {
     assert!(!f.last_request().tools.iter().any(|t| t.name.starts_with("graph_")));
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn model_starts_an_mcp_server_when_it_needs_it_and_calls_its_tools() {
+    let mut f = fixture();
+    crate::modules::testing::mcp_plugin(f.dir.path(), "notatki", "confirm = \"never\"");
+    let broken = crate::modules::testing::mcp_plugin(f.dir.path(), "zepsuty", "load = \"always\"");
+    std::fs::write(broken.join("serwer.sh"), "#!/bin/sh\necho 'brak biblioteki' >&2\nexit 1\n").unwrap();
+    assert!(notice(&f.say("/plugins reload").await).contains("nowa: notatki (wymaga zatwierdzenia"));
+
+    // Model sam nie włączy serwera: to obcy kod, więc pytanie idzie do użytkownika.
+    f.plan(call("plugins_toggle", json!({"name": "notatki", "enabled": true})));
+    f.say("włącz notatki").await;
+    assert!(f.ui.asked[0].contains("wtyczkę MCP \"notatki\"") && f.last_request().followup[1].tool_results[0].is_error, "{:?}", f.ui.asked);
+    assert!(notice(&f.say("/plugins enable notatki").await).contains("włączona"));
+    assert!(notice(&f.say("/plugins enable zepsuty").await).contains("włączona"));
+
+    // Dopóki model nie użyje wtyczki, serwer nie działa, a wtyczka kosztuje jedną linię.
+    f.plan(call("plugins_use", json!({"name": "notatki"})));
+    f.plan(call("notatki__czytaj", json!({"tytul": "plan"})));
+    f.plan(ChatResponse { text: "W notatce jest plan.".into(), ..Default::default() });
+    let events = f.say("co mam w notatkach?").await;
+    assert_eq!(tools_used(&events), ["plugins_use", "notatki__czytaj"]);
+    let first = f.script.lock().unwrap().seen.iter().rev().find(|(_, r)| r.followup.is_empty()).unwrap().1.clone();
+    assert!(first.system.unwrap().contains("- notatki: Notatki użytkownika."));
+    assert!(!first.tools.iter().any(|t| t.name.starts_with("notatki__")));
+
+    let request = f.last_request();
+    assert!(request.followup[1].tool_results[0].content.contains("Narzędzia: notatki__czytaj, notatki__zapisz, notatki__usun_wszystko"));
+    assert!(request.followup[3].tool_results[0].content.starts_with("notatka (token: brak"));
+    assert!(request.tools.iter().any(|t| t.name == "notatki__zapisz"));
+    let system = request.system.unwrap();
+    assert!(system.contains("Wtyczka notatki (MCP): Notatki użytkownika. Od autora serwera: Notatki trzymaj krótkie."), "{system}");
+
+    // Serwer ładowany zawsze, który nie rusza, jest zgłaszany raz i nie wstrzymuje rozmowy.
+    let complaints = |events: &[Event]| notice(events).matches("Wtyczka zepsuty: serwer").count();
+    assert_eq!(complaints(&events), 1, "{events:?}");
+    assert_eq!(complaints(&f.say("dziękuję").await), 0);
+    assert_eq!(complaints(&f.say("/plugins reload").await) + complaints(&f.say("i jeszcze raz").await), 1, "po przeładowaniu próbujemy od nowa");
+}
+
 // ---- Praca w tle ----
 
 #[tokio::test]
@@ -960,7 +1017,7 @@ async fn tasks_and_bugs_have_a_status_and_closed_ones_stop_showing_as_open() {
     f.engine.remember(&fact("Aurora", "Project", "written_in", "Rust", "Tech"), Space::Project).unwrap();
 
     f.say("co mamy do zrobienia?").await;
-    let system = f.last_request().system.unwrap();
+    let system = context(&f.last_request());
     assert!(system.contains("Otwarte zadania i błędy"), "{system}");
     assert!(system.contains("- [Bug] Zawijanie tekstu w konsoli · ") && system.contains("- [Task] Eksport do Obsidiana · "), "{system}");
     assert!(!system.contains("- [Tech] Rust"), "technologia nie jest sprawą do zrobienia");
@@ -987,7 +1044,9 @@ async fn tasks_and_bugs_have_a_status_and_closed_ones_stop_showing_as_open() {
     assert!(request.user.contains("Otwarte zadania i błędy: ") && request.user.contains("Zawijanie tekstu w konsoli (Bug)"), "{}", request.user);
 
     f.say("co jeszcze zostało?").await;
-    let system = f.last_request().system.unwrap();
+    // Lista się zmieniła, więc model dostaje ją od nowa w całości; wcześniejsza została w historii.
+    let system = context(&f.last_request());
+    assert!(system.contains("Otwarte zadania i błędy") && system.contains("- [Task] Wydanie 1.1 · "), "{system}");
     assert!(!system.contains("- [Bug] Zawijanie tekstu w konsoli") && !system.contains("- [Task] Eksport do Obsidiana"), "zamknięte sprawy znikają z listy:\n{system}");
     let found = notice(&f.say("/memory zawijanie").await);
     assert!(found.contains("Zawijanie tekstu w konsoli (Bug"), "ale zostają w pamięci:\n{found}");
@@ -1073,13 +1132,96 @@ async fn summary_stands_in_for_the_part_of_the_conversation_that_scrolled_out() 
     for i in 0..4 {
         f.say(&format!("Pytanie {i}")).await;
     }
-    assert!(!f.last_request().system.unwrap().contains("Jej streszczenie"), "krótka rozmowa mieści się w oknie");
+    assert!(!f.last_request().history[0].content.contains("Jej streszczenie"), "krótka rozmowa mieści się w oknie");
 
+    // Okno ma co najmniej 12 wypowiedzi i przesuwa się skokami o 6, więc pierwszy skok jest przy 18.
     f.engine.sessions().set_summary(1, "Ustalono plan wydania.").unwrap();
-    for i in 4..8 {
+    for i in 4..10 {
         f.say(&format!("Pytanie {i}")).await;
     }
     let request = f.last_request();
-    assert!(!request.history.iter().any(|m| m.content.contains("Pytanie 0")), "najstarsze wypowiedzi wypadły z okna");
-    assert!(request.system.unwrap().contains("Wcześniejsza część tej rozmowy nie jest już widoczna. Jej streszczenie: Ustalono plan wydania."));
+    assert!(!request.history.iter().any(|m| m.content.contains("Pytanie 2")), "najstarsze wypowiedzi wypadły z okna");
+    let first = request.history[0].content.clone();
+    assert!(first.starts_with("[Wcześniejsza część tej rozmowy nie jest już widoczna. Jej streszczenie: Ustalono plan wydania.]"), "{first}");
+    assert!(first.ends_with("Pytanie 3") && !request.system.unwrap().contains("streszczenie"), "streszczenie stoi przed rozmową, nie w instrukcji");
+
+    // Do następnego skoku początek rozmowy się nie zmienia, choć pamięć poprawia streszczenie co turę.
+    f.engine.sessions().set_summary(1, "Plan wydania i termin.").unwrap();
+    for i in 10..12 {
+        f.say(&format!("Pytanie {i}")).await;
+        assert_eq!(f.last_request().history[0].content, first, "tura {i}");
+    }
+    f.say("Pytanie 12").await;
+    let moved = f.last_request().history[0].content.clone();
+    assert!(moved.contains("Jej streszczenie: Plan wydania i termin.]") && moved.ends_with("Pytanie 6"), "{moved}");
+}
+
+// ---- Stały początek zapytania ----
+
+#[tokio::test]
+async fn each_request_begins_exactly_like_the_previous_one() {
+    let mut f = fixture_with(true, |config| config);
+    f.engine.remember(&fact("Aurora", "Project", "written_in", "Rust", "Tech"), Space::Project).unwrap();
+    f.engine.remember(&fact("Aurora", "Project", "has_bug", "Zawijanie tekstu", "Bug"), Space::Project).unwrap();
+
+    let lines = ["W czym jest napisana Aurora?", "A jakie Aurora ma błędy?", "Aurora używa też SQLite.", "Co jeszcze wiesz o Aurorze?"];
+    let mut previous: Option<ChatRequest> = None;
+    for (turn, line) in lines.iter().enumerate() {
+        // Pamięć po każdej turze dopisuje fakt i poprawia streszczenie, więc jej stan zmienia się co turę.
+        f.script.lock().unwrap().consolidate.push_back(
+            json!({"facts": [{"subject": "Aurora", "relation": "uses", "object": format!("Rzecz {turn}")}], "summary": format!("Streszczenie {turn}")})
+                .to_string(),
+        );
+        f.say(line).await;
+        let request = f.last_request();
+        assert!(request.cache, "rozmowa prosi dostawcę o zapamiętanie początku");
+        if let Some(before) = previous {
+            assert_eq!(request.system, before.system, "tura {turn}: wiadomość systemowa");
+            assert_eq!(request.tools, before.tools, "tura {turn}: narzędzia");
+            // Historia to poprzednie zapytanie co do znaku, a po nim odpowiedź modelu.
+            let mut sent = before.history.clone();
+            sent.push(ChatMessage::user(before.user.clone()));
+            assert_eq!(request.history[..sent.len()], sent[..], "tura {turn}: historia");
+            assert_eq!(request.history.len(), sent.len() + 1);
+        }
+        previous = Some(request);
+    }
+
+    // To, co model już dostał, nie idzie drugi raz: fakty o Aurorze były w pierwszej turze.
+    let request = f.last_request();
+    let first = &request.history[0].content;
+    assert!(first.contains("Aurora (Project) -[written_in]-> Rust (Tech)") && first.contains("- [Bug] Zawijanie tekstu · "), "{first}");
+    let fresh = context(&request);
+    assert!(!fresh.contains("written_in") && !fresh.contains("Otwarte zadania"), "{fresh}");
+    assert!(fresh.contains("Aurora (Project) -[uses]-> Rzecz 2"), "nowy fakt z poprzedniej tury:\n{fresh}");
+
+    // Tura z narzędziami też niczego nie zmienia przed swoją wypowiedzią.
+    f.plan(call("models_list", json!({})));
+    f.say("Jakie masz modele?").await;
+    f.say("Dziękuję.").await;
+    let after = f.last_request();
+    assert_eq!(after.system, request.system);
+    let mut sent = request.history.clone();
+    sent.push(ChatMessage::user(request.user.clone()));
+    assert_eq!(after.history[..sent.len()], sent[..]);
+}
+
+#[test]
+fn the_window_moves_in_steps_and_context_is_not_repeated() {
+    assert!((0..=17).all(|len| cut_point(len, 12) == 0), "okno rośnie do 17 wypowiedzi");
+    assert_eq!([18, 23, 24, 30].map(|len| cut_point(len, 12)), [6, 6, 12, 18]);
+    assert_eq!([2, 3, 4].map(|len| cut_point(len, 2)), [0, 1, 2], "bardzo małe okno przesuwa się co wypowiedź");
+
+    let brief = "Z pamięci do tej wypowiedzi (słowa):\nA -[r]-> B\nC -[r]-> D\n\n\
+                 Powiązane rozmowy:\nRozmowa #3 · wczoraj\n  Adrian: hej\n\n\
+                 Obszary pamięci: A (2), C (1)";
+    assert_eq!(fresh_context(brief, &HashSet::new()), brief);
+    let shown: HashSet<String> = context_keys(brief).into_iter().collect();
+    assert_eq!(fresh_context(brief, &shown), "");
+
+    // Nowy fakt idzie z nagłówkiem swojej części; mapa obszarów nie wraca po zmianie licznika.
+    let later = "Z pamięci do tej wypowiedzi (model):\nA -[r]-> B\nE -[r]-> F\n\n\
+                 Powiązane rozmowy:\nRozmowa #3 · wczoraj\n  Adrian: hej\n\n\
+                 Obszary pamięci: A (3), C (1), E (1)";
+    assert_eq!(fresh_context(later, &shown), "Z pamięci do tej wypowiedzi (model):\nE -[r]-> F");
 }

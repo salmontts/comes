@@ -99,6 +99,8 @@ impl Gemini {
             model: json["modelVersion"].as_str().unwrap_or(&self.model).to_string(),
             input_tokens: json.pointer("/usageMetadata/promptTokenCount").and_then(Value::as_u64),
             output_tokens: json.pointer("/usageMetadata/candidatesTokenCount").and_then(Value::as_u64),
+            // Gemini sam zapamiętuje powtarzający się początek zapytania i tu mówi, ile z niego wziął.
+            cached_tokens: json.pointer("/usageMetadata/cachedContentTokenCount").and_then(Value::as_u64),
             tool_calls,
             raw,
         })
@@ -187,13 +189,13 @@ mod tests {
             "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Ru\"}]}}]}\n\n\
              data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"st\"}]}}]}\n\n\
              data: {\"candidates\":[{\"content\":{\"parts\":[{\"functionCall\":{\"name\":\"models_list\",\"args\":{}},\"thoughtSignature\":\"sig\"}]},\"finishReason\":\"STOP\"}],\
-                    \"usageMetadata\":{\"promptTokenCount\":9,\"candidatesTokenCount\":2},\"modelVersion\":\"served\"}\n\n",
+                    \"usageMetadata\":{\"promptTokenCount\":9,\"candidatesTokenCount\":2,\"cachedContentTokenCount\":6},\"modelVersion\":\"served\"}\n\n",
         );
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let answer = provider(url).complete_stream(&request(), tx).await.unwrap();
         assert_eq!(server.join().unwrap().path, "/v1beta/models/test-model:streamGenerateContent?alt=sse");
         assert_eq!((rx.try_recv().unwrap(), rx.try_recv().unwrap()), ("Ru".to_string(), "st".to_string()));
-        assert_eq!((answer.text.as_str(), answer.model.as_str(), answer.input_tokens), ("Rust", "served", Some(9)));
+        assert_eq!((answer.text.as_str(), answer.model.as_str(), answer.input_tokens, answer.cached_tokens), ("Rust", "served", Some(9), Some(6)));
         assert_eq!(answer.tool_calls[0].name, "models_list");
         assert_eq!(
             answer.raw.unwrap().content,

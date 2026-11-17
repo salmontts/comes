@@ -44,6 +44,7 @@ fn reply(author: &str, text: &str) -> Event {
         cloud: false,
         input_tokens: Some(10),
         output_tokens: Some(2),
+        cached_tokens: None,
         elapsed: Duration::from_millis(1500),
     }
 }
