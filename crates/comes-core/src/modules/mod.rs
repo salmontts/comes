@@ -24,7 +24,7 @@ use crate::Engine;
 
 pub use external::ExternalModule;
 pub use filesystem::FilesystemModule;
-pub use memory::{MemoryModule, CONSOLIDATE_MARK, SCOUT_MARK};
+pub use memory::{MemoryModule, CONSOLIDATE_MARK, SCOUT_MARK, TIDY_MARK};
 pub use spacelithium::SpacelithiumModule;
 
 /// Wynik narzędzia: tekst dla modelu albo opis błędu (też dla modelu).
@@ -43,6 +43,36 @@ pub struct Exchange<'a> {
     pub tools: Vec<&'a str>,
 }
 
+/// Praca wtyczki w tle. Wolna część (zapytanie do modelu) biegnie jako osobne zadanie i nie zajmuje
+/// silnika; jej wynik jest potem nakładany na silnik w chwili, gdy ten jest wolny.
+pub struct Job {
+    /// Co widzi użytkownik, gdy zadanie trwa.
+    pub label: String,
+    task: tokio::task::JoinHandle<Result<String, String>>,
+    #[allow(clippy::type_complexity)]
+    apply: Box<dyn FnOnce(&mut Engine, Result<String, String>, &mut dyn SessionSink)>,
+}
+
+impl Job {
+    pub fn new(
+        label: &str,
+        task: tokio::task::JoinHandle<Result<String, String>>,
+        apply: impl FnOnce(&mut Engine, Result<String, String>, &mut dyn SessionSink) + 'static,
+    ) -> Self {
+        Self { label: label.to_string(), task, apply: Box::new(apply) }
+    }
+
+    pub fn is_finished(&self) -> bool {
+        self.task.is_finished()
+    }
+
+    /// Czeka na wynik (jeśli jeszcze go nie ma) i nakłada go na silnik.
+    pub async fn finish(self, engine: &mut Engine, ui: &mut dyn SessionSink) {
+        let outcome = self.task.await.unwrap_or_else(|e| Err(format!("zadanie w tle zostało przerwane: {e}")));
+        (self.apply)(engine, outcome, ui);
+    }
+}
+
 #[async_trait(?Send)]
 pub trait Module {
     fn name(&self) -> &str;
@@ -57,8 +87,11 @@ pub trait Module {
     async fn briefing(&self, _engine: &Engine, _ctx: &Ctx, _query: &str, _ui: &mut dyn SessionSink) -> Option<String> {
         None
     }
-    /// Wołane po turze, w której użytkownik coś powiedział, a model odpowiedział.
-    async fn after_turn(&self, _engine: &mut Engine, _ctx: &Ctx, _exchange: &Exchange<'_>, _ui: &mut dyn SessionSink) {}
+    /// Wołane po turze, w której użytkownik coś powiedział, a model odpowiedział. Praca, która trwa
+    /// (np. zapytanie do modelu pamięci), wraca jako zadanie w tle, żeby użytkownik nie czekał.
+    fn after_turn(&self, _engine: &Engine, _ctx: &Ctx, _exchange: &Exchange<'_>) -> Option<Job> {
+        None
+    }
     async fn call(&self, engine: &mut Engine, ui: &mut dyn SessionSink, ctx: &Ctx, tool: &str, args: &Value) -> ToolOutcome;
 }
 
@@ -108,6 +141,17 @@ pub enum PluginKind {
     External,
 }
 
+/// Kiedy narzędzia wtyczki trafiają do modelu.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Load {
+    /// W każdym zapytaniu.
+    Always,
+    /// Dopiero gdy model włączy wtyczkę w rozmowie (`plugins_use`). Do tego czasu zna tylko jej opis,
+    /// więc nieużywana wtyczka nie kosztuje tokenów w każdej turze.
+    OnDemand,
+}
+
 fn yes() -> bool {
     true
 }
@@ -127,6 +171,9 @@ pub struct Manifest {
     pub enabled: bool,
     #[serde(default)]
     pub description: String,
+    /// `"always"` albo `"on_demand"`. Bez wpisu: pamięć zawsze, pozostałe wbudowane na żądanie, zewnętrzne zawsze.
+    #[serde(default)]
+    pub load: Option<Load>,
     /// Instrukcja dla modelu (wtyczki zewnętrzne).
     #[serde(default)]
     pub instructions: String,
@@ -217,6 +264,7 @@ pub struct Plugin {
     pub description: String,
     pub dir: Option<PathBuf>,
     pub state: PluginState,
+    pub load: Load,
     /// Polecenie wtyczki zewnętrznej, do pokazania użytkownikowi przed zatwierdzeniem.
     pub command: Option<String>,
     module: Option<Box<dyn Module>>,
@@ -353,6 +401,7 @@ impl Plugins {
                 description: String::new(),
                 dir: dir.clone(),
                 state: PluginState::Broken(problem),
+                load: Load::Always,
                 command: None,
                 module: None,
                 fingerprint: None,
@@ -404,12 +453,17 @@ impl Plugins {
             if state == PluginState::Enabled {
                 taken.extend(names);
             }
+            let load = manifest.load.unwrap_or(match (manifest.kind, manifest.name.as_str()) {
+                (PluginKind::Builtin, "memory") | (PluginKind::External, _) => Load::Always,
+                (PluginKind::Builtin, _) => Load::OnDemand,
+            });
             items.push(Plugin {
                 name: manifest.name,
                 kind: Some(manifest.kind),
                 description: manifest.description,
                 dir,
                 state,
+                load,
                 command: manifest.command,
                 module,
                 fingerprint,
@@ -449,6 +503,29 @@ impl Plugins {
         self.items.iter().filter(|p| p.state == PluginState::Enabled).filter_map(|p| p.module.as_deref())
     }
 
+    /// Wtyczki, których narzędzia i instrukcje model dostaje teraz: ładowane zawsze oraz te,
+    /// które włączył w tej rozmowie.
+    pub fn loaded<'a>(&'a self, in_use: &'a [String]) -> impl Iterator<Item = &'a dyn Module> {
+        self.items
+            .iter()
+            .filter(move |p| p.state == PluginState::Enabled && (p.load == Load::Always || in_use.contains(&p.name)))
+            .filter_map(|p| p.module.as_deref())
+    }
+
+    /// Włączone wtyczki, które czekają na użycie: (nazwa, opis).
+    pub fn dormant(&self, in_use: &[String]) -> Vec<(&str, &str)> {
+        self.items
+            .iter()
+            .filter(|p| p.state == PluginState::Enabled && p.load == Load::OnDemand && !in_use.contains(&p.name))
+            .map(|p| (p.name.as_str(), p.description.as_str()))
+            .collect()
+    }
+
+    /// Włączona wtyczka o podanej nazwie.
+    pub fn enabled(&self, name: &str) -> Option<&dyn Module> {
+        self.items.iter().find(|p| p.name == name && p.state == PluginState::Enabled).and_then(|p| p.module.as_deref())
+    }
+
     /// Włączona wtyczka, do której należy narzędzie.
     pub fn owner_of(&self, tool: &str) -> Option<&dyn Module> {
         self.active().find(|module| module.tools().iter().any(|t| t.name == tool))
@@ -472,7 +549,8 @@ impl Plugins {
                 Some(PluginKind::External) => "zewnętrzna",
                 None => "nieznana",
             };
-            let mut line = format!("- {} [{kind}, {}]", plugin.name, self.state_text(plugin));
+            let on_demand = if plugin.load == Load::OnDemand && plugin.state == PluginState::Enabled { ", na żądanie" } else { "" };
+            let mut line = format!("- {} [{kind}, {}{on_demand}]", plugin.name, self.state_text(plugin));
             if !plugin.description.is_empty() {
                 line.push_str(&format!(": {}", plugin.description));
             }

@@ -4,6 +4,8 @@
 name = "filesystem"
 kind = "builtin"
 enabled = true
+# "always": narzędzia w każdym zapytaniu. "on_demand": model włącza wtyczkę w rozmowie, gdy jej potrzebuje.
+load = "on_demand"
 description = "Pliki: drzewo katalogów, czytanie, szukanie w treści, zapis i edycja."
 
 [config]

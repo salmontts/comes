@@ -378,6 +378,36 @@ impl GraphStore for SqliteGraph {
         Ok(true)
     }
 
+    fn remove_edge(&mut self, from: NodeId, relation: &str, to: NodeId) -> Result<bool> {
+        self.fts_stale.set(true);
+        let (a, b) = (self.ix(from)?, self.ix(to)?);
+        let Some(edge) = self.graph.edges_connecting(a, b).find(|e| e.weight().relation == relation).map(|e| e.id()) else {
+            return Ok(false);
+        };
+        self.conn.execute("DELETE FROM edges WHERE src = ?1 AND relation = ?2 AND dst = ?3", params![from, relation, to])?;
+        self.graph.remove_edge(edge);
+        // Wycofany fakt to też zmiana tego, co wiemy o obu końcach.
+        let now = self.now();
+        self.touch(from, now)?;
+        if to != from {
+            self.touch(to, now)?;
+        }
+        Ok(true)
+    }
+
+    fn rename_node(&mut self, id: NodeId, name: &str) -> Result<()> {
+        self.fts_stale.set(true);
+        let ix = self.ix(id)?;
+        let name = non_empty("nazwa węzła", name)?;
+        let space = self.graph[ix].space;
+        if let Some(other) = self.find_node(space, name)?.filter(|other| other.id != id) {
+            return Err(GraphError::Invalid(format!("węzeł \"{}\" już istnieje", other.name)));
+        }
+        self.conn.execute("UPDATE nodes SET name = ?1, name_key = ?2 WHERE id = ?3", params![name, name.to_lowercase(), id])?;
+        self.graph[ix].name = name.to_string();
+        self.touch(id, self.now())
+    }
+
     /// Nazwy są oceniane dokładnie (z tolerancją odmiany); indeks pełnotekstowy dokłada węzły,
     /// w których słowo występuje we właściwościach, rodzaju albo relacjach.
     fn search(&self, query: &str) -> Result<Vec<(NodeId, f32)>> {
@@ -599,5 +629,40 @@ mod tests {
             assert_eq!(g.node(rust.id).unwrap().unwrap().updated_at, 5_000);
             g.set_prop(rust.id, "wersja", "1.99").unwrap();
         }
+    }
+
+    #[test]
+    fn single_facts_can_be_retracted_and_nodes_renamed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("graph.db");
+        let mut g = SqliteGraph::open(&path).unwrap();
+        g.set_now(Some(1_000));
+        let adrian = g.upsert_node(Space::User, "User", "Adrian").unwrap();
+        let rust = g.upsert_node(Space::Project, "Tech", "Rust").unwrap();
+        let zig = g.upsert_node(Space::Project, "Tech", "Zig").unwrap();
+        g.upsert_edge(adrian, "prefers", rust, 1.0).unwrap();
+        g.upsert_edge(adrian, "uses", rust, 1.0).unwrap();
+
+        g.set_now(Some(2_000));
+        assert!(g.remove_edge(adrian, "prefers", rust).unwrap());
+        assert!(!g.remove_edge(adrian, "prefers", rust).unwrap(), "drugi raz nie ma czego usuwać");
+        assert!(!g.remove_edge(adrian, "prefers", zig).unwrap());
+        let relations: Vec<String> = g.edges().unwrap().into_iter().map(|e| e.relation).collect();
+        assert_eq!(relations, ["uses"], "drugi fakt między tymi samymi węzłami zostaje");
+        assert_eq!(g.node(rust).unwrap().unwrap().updated_at, 2_000);
+
+        g.rename_node(rust, "Rust 2024").unwrap();
+        assert!(g.find_node(Space::Project, "rust").unwrap().is_none());
+        assert_eq!(g.search("2024").unwrap(), [(rust, 1.0)], "indeks szukania zna nową nazwę");
+        assert!(g.rename_node(zig, "RUST 2024").is_err(), "nazwa zajęta przez inny węzeł");
+        g.rename_node(zig, "ZIG").unwrap();
+
+        // Zmiany są w bazie, nie tylko w pamięci.
+        drop(g);
+        let g = SqliteGraph::open(&path).unwrap();
+        let rust = g.find_node(Space::Project, "Rust 2024").unwrap().unwrap();
+        assert_eq!((rust.created_at, rust.updated_at), (1_000, 2_000));
+        assert_eq!(g.edges().unwrap().len(), 1);
+        assert_eq!(g.find_node(Space::Project, "zig").unwrap().unwrap().name, "ZIG");
     }
 }

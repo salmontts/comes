@@ -280,6 +280,30 @@ impl Engine {
         self.set_config_value(Some("memory"), key, if on { "true" } else { "false" })
     }
 
+    /// To samo co [`ask_memory_model`](Self::ask_memory_model), ale jako zadanie w tle: zwraca od razu,
+    /// a odpowiedź modelu przychodzi przez uchwyt. Silnik nie jest w tym czasie zajęty.
+    pub fn spawn_memory_request(
+        &self,
+        system: String,
+        user: String,
+        max_tokens: u32,
+        timeout: std::time::Duration,
+    ) -> Result<tokio::task::JoinHandle<std::result::Result<String, String>>> {
+        let alias = self.config.memory_model().to_string();
+        let (alias, model, provider) = self.provider(Some(&alias))?;
+        self.log_outbound(serde_json::json!({
+            "alias": alias, "model": model.model, "cloud": model.provider.is_cloud(), "purpose": "memory", "query": user,
+        }))?;
+        let alias = alias.to_string();
+        let request = ChatRequest { system: Some(system), user, max_tokens, quick: true, ..Default::default() };
+        Ok(tokio::spawn(async move {
+            match tokio::time::timeout(timeout, provider.complete(&request)).await {
+                Ok(response) => response.map(|r| r.text).map_err(|e| e.to_string()),
+                Err(_) => Err(format!("model pamięci \"{alias}\" nie odpowiedział w ciągu {} s", timeout.as_secs())),
+            }
+        }))
+    }
+
     /// Jedno krótkie zapytanie do modelu pamięci, bez narzędzi i bez strumieniowania, z limitem czasu.
     pub async fn ask_memory_model(&self, system: String, user: String, max_tokens: u32, timeout: std::time::Duration) -> Result<String> {
         let alias = self.config.memory_model().to_string();
@@ -445,6 +469,11 @@ impl Engine {
 
     pub fn graph(&self) -> &dyn GraphStore {
         self.graph.as_ref()
+    }
+
+    /// Graf do zmian, których nie da się wyrazić jako zapis faktu (status, zmiana nazwy, wycofanie faktu).
+    pub fn graph_mut(&mut self) -> &mut dyn GraphStore {
+        self.graph.as_mut()
     }
 
     fn user_node(&self) -> Result<Option<NodeId>> {

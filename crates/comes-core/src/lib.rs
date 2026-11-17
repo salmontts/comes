@@ -23,7 +23,7 @@ pub use config::{default_home, Autonomy, Config, ContextConfig, MemoryConfig, Ro
 pub use engine::{tag_message, Answer, Context, Engine, Fact, Handoff, ProviderFactory, Said};
 pub use extract::parse_facts;
 pub use router::{Depth, Intent, Route};
-pub use modules::{CONSOLIDATE_MARK, SCOUT_MARK, Ctx, Exchange, ExternalModule, FilesystemModule, MemoryModule, Module, Plugin, PluginKind, PluginState, Plugins, SpacelithiumModule, ToolOutcome};
+pub use modules::{CONSOLIDATE_MARK, SCOUT_MARK, TIDY_MARK, Ctx, Job, Load, Exchange, ExternalModule, FilesystemModule, MemoryModule, Module, Plugin, PluginKind, PluginState, Plugins, SpacelithiumModule, ToolOutcome};
 pub use session::{Event, Layout, Session, SessionSink, HELP, MAX_TOOL_ROUNDS};
 pub use handoff::{ConfiguredTarget, HandoffConfig, HandoffTarget, Profile, SinkKind};
 

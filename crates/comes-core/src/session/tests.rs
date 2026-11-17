@@ -6,7 +6,7 @@ use comes_llm::{ChatResponse, LlmError, LlmProvider};
 
 use super::*;
 use crate::modules::testing::Ui;
-use crate::modules::{CONSOLIDATE_MARK, SCOUT_MARK};
+use crate::modules::{CONSOLIDATE_MARK, SCOUT_MARK, TIDY_MARK};
 use crate::{Fact, DEFAULT_CONFIG};
 
 #[derive(Default)]
@@ -19,6 +19,7 @@ struct Script {
     memory: Vec<(&'static str, ChatRequest)>,
     scout: VecDeque<String>,
     consolidate: VecDeque<String>,
+    tidy: VecDeque<String>,
     /// Następne zapytanie do modelu rozmowy kończy się tym błędem.
     fail: Option<String>,
     /// Model rozmowy nie odpowiada wcale (do testu przerwania).
@@ -37,12 +38,16 @@ const HANG: &str = "HANG";
 impl LlmProvider for Fake {
     async fn complete(&self, request: &ChatRequest) -> comes_llm::Result<ChatResponse> {
         let system = request.system.clone().unwrap_or_default();
-        let kind = [("scout", SCOUT_MARK), ("consolidate", CONSOLIDATE_MARK)].into_iter().find(|(_, mark)| system.starts_with(mark));
+        let kind = [("scout", SCOUT_MARK), ("consolidate", CONSOLIDATE_MARK), ("tidy", TIDY_MARK)].into_iter().find(|(_, mark)| system.starts_with(mark));
         if let Some((kind, _)) = kind {
             let text = {
                 let mut script = self.script.lock().unwrap();
                 script.memory.push((kind, request.clone()));
-                let queue = if kind == "scout" { &mut script.scout } else { &mut script.consolidate };
+                let queue = match kind {
+                    "scout" => &mut script.scout,
+                    "tidy" => &mut script.tidy,
+                    _ => &mut script.consolidate,
+                };
                 queue.pop_front().unwrap_or_else(|| "{}".into())
             };
             if text == HANG {
@@ -121,6 +126,8 @@ impl Fixture {
     async fn say(&mut self, line: &str) -> Vec<Event> {
         self.ui.events.clear();
         self.session.handle(&mut self.engine, line, &mut self.ui).await;
+        // Praca w tle (zapis ustaleń) kończy się przed sprawdzeniem wyniku.
+        self.session.settle(&mut self.engine, &mut self.ui, true).await;
         self.ui.events.clone()
     }
     /// Nowy proces: ten sam katalog danych, nowa, pusta rozmowa.
@@ -196,16 +203,20 @@ async fn model_knows_it_is_comes_and_sees_its_models_plugins_and_tools() {
         "[model pamięci]",
         "odpowiadasz jako \"local\"",
         "Wtyczka memory (węzłów: 1, rozmów: 1, model pamięci: local)",
-        "Wtyczka filesystem (katalog roboczy:",
-        "Wtyczka spacelithium:",
+        "Wtyczki, które czekają na użycie.",
+        "- filesystem: Pliki:",
+        "- spacelithium: Eksport grafu pamięci",
         "Teraz jest 20",
     ] {
         assert!(system.contains(expected), "brak „{expected}” w:\n{system}");
     }
     let names: Vec<&str> = request.tools.iter().map(|t| t.name.as_str()).collect();
-    for tool in ["models_list", "models_configure", "window_split", "plugins_toggle", "comes_manual", "memory_timeline", "fs_edit", "graph_export_spacelithium"] {
+    for tool in ["models_list", "models_configure", "window_split", "plugins_use", "plugins_toggle", "comes_manual", "memory_timeline", "memory_update"] {
         assert!(names.contains(&tool), "{names:?}");
     }
+    // Wtyczki ładowane na żądanie nie kosztują tokenów, dopóki nie są potrzebne.
+    assert!(!names.iter().any(|n| n.starts_with("fs_") || n.starts_with("graph_")), "{names:?}");
+    assert!(!system.contains("Wtyczka filesystem") && !system.contains("fs_edit zamienia"), "{system}");
 }
 
 #[tokio::test]
@@ -634,7 +645,6 @@ async fn consolidation_saves_facts_tasks_and_a_dated_summary_after_each_turn() {
     f.plan(ChatResponse { text: "Dopisuję do planu.".into(), ..Default::default() });
     let events = f.say("Dodajmy moduł filesystemu. Wolę pisać w Ruście.").await;
 
-    assert!(events.iter().any(|e| matches!(e, Event::Status(s) if s.contains("pamięć zapisuje ustalenia"))));
     let remembered: Vec<&Vec<String>> = events.iter().filter_map(|e| if let Event::Remembered(facts) = e { Some(facts) } else { None }).collect();
     assert_eq!(remembered, [&vec!["COMES -[has_task]-> Moduł filesystemu".to_string(), "Adrian -[prefers]-> Rust".to_string()]]);
     let task = f.engine.graph().find_node(Space::Project, "Moduł filesystemu").unwrap().unwrap();
@@ -773,7 +783,7 @@ async fn retry_keeps_the_addressee_and_drops_partial_answers() {
 async fn plugins_are_listed_toggled_and_reflected_in_what_the_model_gets() {
     let mut f = fixture();
     let listed = notice(&f.say("/plugins").await);
-    for expected in ["- filesystem [wbudowana, włączona]", "- memory [wbudowana, włączona]", "- spacelithium [wbudowana, włączona]", "Narzędzia: fs_tree"] {
+    for expected in ["- filesystem [wbudowana, włączona, na żądanie]", "- memory [wbudowana, włączona]", "- spacelithium [wbudowana, włączona, na żądanie]", "Narzędzia: fs_tree"] {
         assert!(listed.contains(expected), "{listed}");
     }
 
@@ -834,6 +844,17 @@ async fn external_plugin_dropped_into_the_folder_works_after_reload_and_approval
 async fn model_works_with_files_through_the_filesystem_plugin() {
     let mut f = fixture();
     std::fs::write(f.work.path().join("notatka.md"), "# Plan\nstary punkt\n").unwrap();
+    // Model najpierw włącza wtyczkę: dostaje jej instrukcję, a w następnym kroku narzędzia.
+    f.plan(call("plugins_use", json!({"name": "filesystem"})));
+    f.plan(ChatResponse { text: "Mam już narzędzia plików.".into(), ..Default::default() });
+    f.say("będziemy pracować na plikach").await;
+    let request = f.last_request();
+    assert!(request.followup[1].tool_results[0].content.contains("Wtyczka filesystem jest gotowa. Narzędzia: fs_tree, fs_read"));
+    assert!(request.tools.iter().any(|t| t.name == "fs_edit") && !request.tools.iter().any(|t| t.name.starts_with("graph_")));
+    let system = request.system.unwrap();
+    assert!(system.contains("Wtyczka filesystem (katalog roboczy:") && !system.contains("- filesystem: Pliki"), "{system}");
+    assert!(system.contains("- spacelithium: Eksport"), "druga wtyczka dalej czeka");
+
     f.plan(call("fs_read", json!({"path": "notatka.md"})));
     f.plan(call("fs_edit", json!({"path": "notatka.md", "old_text": "stary punkt", "new_text": "nowy punkt"})));
     f.plan(ChatResponse { text: "Chcę zmienić punkt.".into(), ..Default::default() });
@@ -845,8 +866,220 @@ async fn model_works_with_files_through_the_filesystem_plugin() {
 
     f.ui.confirm = true;
     f.plan(call("fs_edit", json!({"path": "notatka.md", "old_text": "stary punkt", "new_text": "nowy punkt"})));
+    f.plan(call("plugins_use", json!({"name": "spacelithium"})));
     f.plan(call("graph_export_spacelithium", json!({"output_path": "graf"})));
     f.say("to zmień").await;
     assert_eq!(std::fs::read_to_string(f.work.path().join("notatka.md")).unwrap(), "# Plan\nnowy punkt\n");
     assert!(f.work.path().join("graf/spacelithium.html").exists());
+    assert!(error(&f.say("/plugins disable filesystem").await).is_empty());
+    f.plan(call("plugins_use", json!({"name": "filesystem"})));
+    f.say("jeszcze raz pliki").await;
+    assert!(f.last_request().followup[1].tool_results[0].is_error, "wyłączonej wtyczki nie da się użyć");
+
+    // Nowa rozmowa zaczyna znów bez wtyczek na żądanie.
+    f.say("/new").await;
+    f.say("hej").await;
+    assert!(!f.last_request().tools.iter().any(|t| t.name.starts_with("graph_")));
+}
+
+// ---- Praca w tle ----
+
+#[tokio::test]
+async fn saving_what_was_agreed_does_not_hold_up_the_conversation() {
+    let mut f = fixture_with(true, |config| config);
+    f.script.lock().unwrap().consolidate.push_back(HANG.into());
+
+    // Model pamięci nie odpowiada wcale, a mimo to odpowiedź przychodzi i można pisać dalej.
+    f.ui.events.clear();
+    f.session.handle(&mut f.engine, "Ustalmy plan", &mut f.ui).await;
+    assert_eq!(replies(&f.ui.events), ["local#1"]);
+    assert_eq!(f.session.background(), Some("pamięć zapisuje ustalenia"));
+    tokio::task::yield_now().await;
+    f.session.settle(&mut f.engine, &mut f.ui, false).await;
+    assert_eq!(f.session.background(), Some("pamięć zapisuje ustalenia"), "nieskończonej pracy nie da się nałożyć, ale też nie blokuje");
+
+    f.session.handle(&mut f.engine, "I jeszcze jedno", &mut f.ui).await;
+    assert_eq!(replies(&f.ui.events), ["local#1", "local#2"]);
+    tokio::task::yield_now().await;
+    let consolidations = f.memory_calls().iter().filter(|(kind, _)| *kind == "consolidate").count();
+    assert_eq!(consolidations, 1, "druga tura czeka na swoją kolej, zamiast pisać streszczenie równolegle");
+}
+
+#[tokio::test]
+async fn background_work_runs_one_turn_at_a_time_so_each_sees_the_previous_summary() {
+    let mut f = fixture_with(true, |config| config);
+    {
+        let mut script = f.script.lock().unwrap();
+        script.consolidate.push_back(json!({"facts": [], "summary": "Pierwsze streszczenie."}).to_string());
+        script.consolidate.push_back(json!({"facts": [], "summary": "Drugie streszczenie."}).to_string());
+    }
+    // Dwie tury jedna po drugiej, bez czekania na pamięć pomiędzy nimi.
+    f.session.handle(&mut f.engine, "Pierwsza sprawa", &mut f.ui).await;
+    f.session.handle(&mut f.engine, "Druga sprawa", &mut f.ui).await;
+    f.session.settle(&mut f.engine, &mut f.ui, true).await;
+    assert_eq!(f.session.background(), None);
+
+    let requests: Vec<ChatRequest> = f.memory_calls().into_iter().filter(|(kind, _)| *kind == "consolidate").map(|(_, r)| r).collect();
+    assert_eq!(requests.len(), 2);
+    assert!(requests[0].user.contains("Pierwsza sprawa") && !requests[0].user.contains("Druga sprawa"));
+    assert!(requests[1].user.contains("Poprzednie streszczenie rozmowy: Pierwsze streszczenie."), "{}", requests[1].user);
+    assert!(requests[1].quick, "zapytania pamięci idą bez rozumowania");
+    assert_eq!(f.engine.sessions().get(1).unwrap().unwrap().info.summary, "Drugie streszczenie.");
+}
+
+// ---- Higiena pamięci ----
+
+#[tokio::test]
+async fn saving_points_out_similar_nodes_instead_of_creating_near_duplicates() {
+    let mut f = fixture();
+    f.engine.remember(&fact("Aurora", "Project", "has_bug", "Zawijanie tekstu w konsoli", "Bug"), Space::Project).unwrap();
+    let nodes = |f: &Fixture| f.engine.graph().nodes(Some(Space::Project)).unwrap().len();
+    let before = nodes(&f);
+
+    // Ta sama rzecz innymi słowami: model dostaje listę podobnych węzłów zamiast cichego duplikatu.
+    f.plan(call("memory_save", json!({"subject": "Aurora", "relation": "has_task", "object": "naprawa zawijania tekstu w konsolach"})));
+    f.plan(call("memory_save", json!({"subject": "Aurora", "relation": "has_task", "object": "Zawijanie tekstu w konsoli"})));
+    f.say("zapisz zadanie").await;
+    let results: Vec<ToolResult> = f.last_request().followup.iter().flat_map(|m| m.tool_results.clone()).collect();
+    assert!(results[0].is_error && results[0].content.contains("\"Zawijanie tekstu w konsoli\" (Bug)") && results[0].content.contains("new=true"), "{}", results[0].content);
+    assert!(!results[1].is_error, "dokładna nazwa istniejącego węzła przechodzi");
+    assert_eq!(nodes(&f), before);
+
+    // Rzeczywiście nowa rzecz: z new=true zapis się udaje. Niepodobne nazwy nie wymagają niczego.
+    f.plan(call("memory_save", json!({"subject": "Aurora", "relation": "has_task", "object": "zawijanie tekstu w edytorze", "new": true})));
+    f.plan(call("memory_save", json!({"subject": "Aurora", "relation": "uses", "object": "SQLite"})));
+    f.say("i jeszcze to").await;
+    assert_eq!(nodes(&f), before + 2);
+}
+
+#[tokio::test]
+async fn tasks_and_bugs_have_a_status_and_closed_ones_stop_showing_as_open() {
+    let mut f = fixture_with(true, |config| config.replace("scout = true", "scout = false"));
+    f.engine.remember(&fact("Aurora", "Project", "has_bug", "Zawijanie tekstu w konsoli", "Bug"), Space::Project).unwrap();
+    f.engine.remember(&fact("Aurora", "Project", "has_task", "Eksport do Obsidiana", "Task"), Space::Project).unwrap();
+    f.engine.remember(&fact("Aurora", "Project", "written_in", "Rust", "Tech"), Space::Project).unwrap();
+
+    f.say("co mamy do zrobienia?").await;
+    let system = f.last_request().system.unwrap();
+    assert!(system.contains("Otwarte zadania i błędy"), "{system}");
+    assert!(system.contains("- [Bug] Zawijanie tekstu w konsoli · ") && system.contains("- [Task] Eksport do Obsidiana · "), "{system}");
+    assert!(!system.contains("- [Tech] Rust"), "technologia nie jest sprawą do zrobienia");
+
+    // Model zamyka zadanie narzędziem; pamięć po turze zamyka błąd, o którym użytkownik powiedział, że naprawiony.
+    f.script.lock().unwrap().consolidate.push_back(
+        json!({"facts": [{"subject": "Aurora", "relation": "has_task", "object": "do obsidiana eksport", "object_kind": "Task"}],
+               "done": ["Zawijanie tekstu w konsoli", "Nie ma takiego"], "summary": "Zamknięto dwie sprawy."})
+        .to_string(),
+    );
+    f.plan(call("memory_update", json!({"name": "Eksport do Obsidiana", "status": "done"})));
+    let events = f.say("eksport zrobiony, a zawijanie naprawione").await;
+    let remembered: Vec<String> = events.iter().filter_map(|e| if let Event::Remembered(facts) = e { Some(facts.join(" | ")) } else { None }).collect();
+    assert_eq!(remembered, ["Aurora -[has_task]-> Eksport do Obsidiana | zamknięte: Zawijanie tekstu w konsoli"], "te same słowa w innej kolejności trafiają do istniejącego węzła");
+    assert!(f.engine.graph().find_node(Space::Project, "do obsidiana eksport").unwrap().is_none());
+    // Nazwy różniące się liczbą to różne rzeczy, choć słowa są te same.
+    f.engine.remember(&fact("Aurora", "Project", "has_task", "Wydanie 1.0", "Task"), Space::Project).unwrap();
+    f.script.lock().unwrap().consolidate.push_back(
+        json!({"facts": [{"subject": "Aurora", "relation": "has_task", "object": "Wydanie 1.1", "object_kind": "Task"}], "summary": "s"}).to_string(),
+    );
+    f.say("zaplanujmy też wydanie 1.1").await;
+    assert!(f.engine.graph().find_node(Space::Project, "Wydanie 1.1").unwrap().is_some());
+    let (_, request) = f.memory_calls().pop().unwrap();
+    assert!(request.user.contains("Otwarte zadania i błędy: ") && request.user.contains("Zawijanie tekstu w konsoli (Bug)"), "{}", request.user);
+
+    f.say("co jeszcze zostało?").await;
+    let system = f.last_request().system.unwrap();
+    assert!(!system.contains("- [Bug] Zawijanie tekstu w konsoli") && !system.contains("- [Task] Eksport do Obsidiana"), "zamknięte sprawy znikają z listy:\n{system}");
+    let found = notice(&f.say("/memory zawijanie").await);
+    assert!(found.contains("Zawijanie tekstu w konsoli (Bug"), "ale zostają w pamięci:\n{found}");
+
+    // Ponowne otwarcie, zmiana nazwy i właściwość.
+    f.plan(call("memory_update", json!({"name": "Zawijanie tekstu w konsoli", "status": "open", "rename": "Zawijanie w polu wpisywania", "property": "priorytet", "value": "wysoki"})));
+    f.plan(call("memory_update", json!({"name": "Rust"})));
+    f.plan(call("memory_update", json!({"name": "Rust", "status": "może"})));
+    f.say("jednak nie działa").await;
+    let results: Vec<ToolResult> = f.last_request().followup.iter().flat_map(|m| m.tool_results.clone()).collect();
+    assert!(results[0].content.contains("otwarte ponownie") && results[1].is_error && results[2].is_error, "{results:?}");
+    let bug = f.engine.graph().find_node(Space::Project, "Zawijanie w polu wpisywania").unwrap().unwrap();
+    assert_eq!((bug.props["status"].as_str(), bug.props["priorytet"].as_str()), ("open", "wysoki"));
+}
+
+#[tokio::test]
+async fn a_single_fact_can_be_retracted_with_the_users_yes() {
+    let mut f = fixture();
+    f.engine.remember(&Fact::new("Adrian", "prefers", "Rust"), Space::Project).unwrap();
+    f.engine.remember(&Fact::new("Adrian", "uses", "Rust"), Space::Project).unwrap();
+    // Graf zawiera też opis samego COMES; liczą się tylko fakty o Rustcie.
+    let relations = |f: &Fixture| {
+        let rust = f.engine.graph().find_node(Space::Project, "Rust").unwrap().unwrap();
+        let mut found: Vec<String> = f.engine.graph().incident_edges(rust.id).unwrap().into_iter().map(|e| e.relation).collect();
+        found.sort();
+        found
+    };
+
+    f.plan(call("memory_forget", json!({"subject": "Adrian", "relation": "prefers", "object": "Rust"})));
+    f.say("już nie wolę Rusta").await;
+    assert_eq!(relations(&f).len(), 2, "bez zgody fakt zostaje");
+    assert!(f.ui.asked[0].contains("Adrian -[prefers]-> Rust"), "{:?}", f.ui.asked);
+
+    f.ui.confirm = true;
+    f.plan(call("memory_forget", json!({"subject": "Adrian", "relation": "prefers", "object": "Rust"})));
+    f.plan(call("memory_forget", json!({"subject": "Adrian", "relation": "hates", "object": "Rust"})));
+    f.plan(call("memory_forget", json!({})));
+    f.say("naprawdę").await;
+    assert_eq!(relations(&f), ["uses"], "znika jeden fakt, a nie cały węzeł");
+    assert!(f.engine.graph().find_node(Space::Project, "Rust").unwrap().is_some());
+    let results: Vec<ToolResult> = f.last_request().followup.iter().flat_map(|m| m.tool_results.clone()).collect();
+    assert!(!results[0].is_error && results[1].is_error && results[2].is_error, "{results:?}");
+}
+
+#[tokio::test]
+async fn tidying_merges_duplicates_only_after_the_user_agrees() {
+    let mut f = fixture();
+    f.engine.remember(&fact("Aurora", "Project", "has_bug", "Zawijanie tekstu w konsoli", "Bug"), Space::Project).unwrap();
+    f.engine.remember(&fact("Aurora", "Project", "has_task", "naprawa błędu zawijania", "Task"), Space::Project).unwrap();
+    f.engine.remember(&fact("naprawa błędu zawijania", "Task", "blocks", "Wydanie 1.0", "Milestone"), Space::Project).unwrap();
+    let proposal = json!({"merge": [
+        {"keep": "Zawijanie tekstu w konsoli", "drop": ["naprawa błędu zawijania", "Nie ma takiego", "Zawijanie tekstu w konsoli"], "why": "to ten sam błąd"},
+        {"keep": "Nie ma takiego", "drop": ["Aurora"]}
+    ]});
+    let names = |f: &Fixture| f.engine.graph().nodes(Some(Space::Project)).unwrap().into_iter().map(|n| n.name).collect::<Vec<_>>();
+
+    f.script.lock().unwrap().tidy.push_back(proposal.to_string());
+    let declined = notice(&f.say("/memory tidy").await);
+    assert!(declined.contains("Nic nie połączono") && names(&f).contains(&"naprawa błędu zawijania".to_string()), "{declined}");
+    assert_eq!(f.ui.asked.len(), 1, "pytanie tylko o sensowną propozycję");
+    assert!(f.ui.asked[0].contains("„naprawa błędu zawijania” z „Zawijanie tekstu w konsoli”") && f.ui.asked[0].contains("to ten sam błąd"));
+    let (kind, request) = f.memory_calls().pop().unwrap();
+    assert!(kind == "tidy" && request.user.contains("naprawa błędu zawijania (Task; powiązań: 2)"), "{}", request.user);
+
+    f.ui.confirm = true;
+    f.script.lock().unwrap().tidy.push_back(proposal.to_string());
+    let merged = notice(&f.say("/memory tidy").await);
+    assert!(merged.contains("Połączono: „naprawa błędu zawijania” → „Zawijanie tekstu w konsoli”"), "{merged}");
+    assert!(!names(&f).contains(&"naprawa błędu zawijania".to_string()) && names(&f).contains(&"Aurora".to_string()));
+    // Powiązania wchłoniętego węzła przeszły na ten, który został.
+    let kept = f.engine.graph().find_node(Space::Project, "Zawijanie tekstu w konsoli").unwrap().unwrap();
+    let mut relations: Vec<String> = f.engine.graph().incident_edges(kept.id).unwrap().into_iter().map(|e| e.relation).collect();
+    relations.sort();
+    assert_eq!(relations, ["blocks", "has_bug", "has_task"]);
+
+    f.script.lock().unwrap().tidy.push_back("{\"merge\": []}".into());
+    assert!(notice(&f.say("/memory tidy").await).contains("nie znalazł"));
+}
+
+#[tokio::test]
+async fn summary_stands_in_for_the_part_of_the_conversation_that_scrolled_out() {
+    let mut f = fixture();
+    for i in 0..4 {
+        f.say(&format!("Pytanie {i}")).await;
+    }
+    assert!(!f.last_request().system.unwrap().contains("Jej streszczenie"), "krótka rozmowa mieści się w oknie");
+
+    f.engine.sessions().set_summary(1, "Ustalono plan wydania.").unwrap();
+    for i in 4..8 {
+        f.say(&format!("Pytanie {i}")).await;
+    }
+    let request = f.last_request();
+    assert!(!request.history.iter().any(|m| m.content.contains("Pytanie 0")), "najstarsze wypowiedzi wypadły z okna");
+    assert!(request.system.unwrap().contains("Wcześniejsza część tej rozmowy nie jest już widoczna. Jej streszczenie: Ustalono plan wydania."));
 }

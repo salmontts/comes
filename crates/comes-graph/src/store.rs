@@ -37,6 +37,12 @@ pub trait GraphStore {
     /// Usuwa węzeł razem z jego krawędziami. Zwraca `false`, gdy go nie było.
     fn remove_node(&mut self, id: NodeId) -> Result<bool>;
 
+    /// Usuwa jedną krawędź. Zwraca `false`, gdy jej nie było.
+    fn remove_edge(&mut self, from: NodeId, relation: &str, to: NodeId) -> Result<bool>;
+
+    /// Zmienia nazwę węzła. Błąd, gdy w tej samej przestrzeni jest już inny węzeł o tej nazwie.
+    fn rename_node(&mut self, id: NodeId, name: &str) -> Result<()>;
+
     /// Usuwa całą przestrzeń. Służy do odtwarzania podgrafu `system` przy starcie.
     fn clear_space(&mut self, space: Space) -> Result<()>;
 

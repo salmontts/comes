@@ -605,8 +605,11 @@ async fn event_loop(terminal: &mut ratatui::DefaultTerminal, engine: &mut Engine
     let mut tick = tokio::time::interval(Duration::from_millis(150));
 
     loop {
+        // Silnik jest teraz wolny: nakładamy to, co wtyczki skończyły robić w tle.
+        session.settle(engine, &mut Sink(app.clone()), false).await;
         let talk = session.layout().clone();
-        let mut status = Status { modules: bar_modules(&session, engine), busy: false };
+        let background = session.background().map(|label| format!(" │ {label}…")).unwrap_or_default();
+        let mut status = Status { modules: format!("{}{background}", bar_modules(&session, engine)), busy: false };
         {
             let mut app = app.borrow_mut();
             app.models = engine.config().models.keys().cloned().collect();
@@ -618,7 +621,12 @@ async fn event_loop(terminal: &mut ratatui::DefaultTerminal, engine: &mut Engine
         let line = match queued {
             Some(line) => line,
             None => {
-                let Some(event) = keys.recv().await else { break };
+                // Gdy coś pracuje w tle, budzimy się co chwilę, żeby nałożyć wynik zaraz po jego nadejściu.
+                let event = tokio::select! {
+                    event = keys.recv() => event,
+                    _ = tick.tick(), if session.background().is_some() => continue,
+                };
+                let Some(event) = event else { break };
                 let action = app.borrow_mut().on_event(event, false);
                 match action {
                     Action::Submit(line) => line,
@@ -698,6 +706,13 @@ async fn event_loop(terminal: &mut ratatui::DefaultTerminal, engine: &mut Engine
         if quit {
             break;
         }
+    }
+    // Zapis ustaleń z ostatniej tury kończy się przed wyjściem, żeby nic nie przepadło.
+    if session.background().is_some() {
+        app.borrow_mut().apply(Event::Notice("Kończę zapis ustaleń z ostatniej tury…".into()));
+        let talk = session.layout().clone();
+        terminal.draw(|frame| draw(frame, &app.borrow(), &talk, &Status::default()))?;
+        session.settle(engine, &mut Sink(app.clone()), true).await;
     }
     Ok(())
 }

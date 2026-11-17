@@ -2,4 +2,6 @@
 name = "spacelithium"
 kind = "builtin"
 enabled = true
+# "always": narzędzia w każdym zapytaniu. "on_demand": model włącza wtyczkę w rozmowie, gdy jej potrzebuje.
+load = "on_demand"
 description = "Eksport grafu pamięci: notatki Markdown dla Obsidiana oraz JSON z samodzielnym podglądem HTML."

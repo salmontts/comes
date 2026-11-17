@@ -122,7 +122,11 @@ pub fn run(mut engine: Engine, runtime: &tokio::runtime::Runtime, first_run: boo
             "" => continue,
             "/quit" | "/koniec" | "/exit" => break,
             "/start" => println!("{}", runtime.block_on(banner(&engine, &mut session, true))),
-            text => runtime.block_on(session.handle(&mut engine, text, &mut printer)),
+            text => runtime.block_on(async {
+                session.handle(&mut engine, text, &mut printer).await;
+                // W trybie liniowym nie ma kiedy pracować w tle, więc zapis ustaleń kończy się od razu.
+                session.settle(&mut engine, &mut printer, true).await;
+            }),
         }
     }
     Ok(())

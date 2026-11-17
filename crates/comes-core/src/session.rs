@@ -7,6 +7,7 @@
 //! Sesja nie zna interfejsu. Zdarzenia oddaje przez [`SessionSink`], więc ten sam kod obsługuje
 //! okno TUI, tryb liniowy i testy.
 
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -19,7 +20,7 @@ use serde_json::{json, Value};
 
 use crate::clock;
 use crate::engine::{tag_message, Said};
-use crate::modules::{arg, required, tool, Ctx, Env, Exchange, Plugins, ToolOutcome};
+use crate::modules::{arg, required, tool, Ctx, Env, Exchange, Job, Plugins, ToolOutcome};
 use crate::Engine;
 
 /// Ile razy model może wywołać narzędzia w jednej turze, zanim musi odpowiedzieć tekstem.
@@ -50,6 +51,7 @@ Komendy:
   @<nazwa> <treść>             wiadomość tylko do jednego modelu
   /memory [pytanie]            stan pamięci albo szukanie w niej
   /memory model <nazwa>        model pamięci; /memory auto on|off, /memory scout on|off
+  /memory tidy                 porządki: łączenie węzłów opisujących to samo (za Twoją zgodą)
   /plugins                     wtyczki; /plugins enable|disable <nazwa>, /plugins reload
   /handoff <cel> <zadanie>     przekazuje zadanie z kontekstem z pamięci do innego narzędzia";
 
@@ -169,6 +171,19 @@ pub struct Session {
     id: Option<i64>,
     /// Czy od ostatniego zapisu coś się zmieniło.
     dirty: bool,
+    /// Wtyczki ładowane na żądanie, które model włączył w tej rozmowie.
+    in_use: Vec<String>,
+    /// Praca wtyczek po ostatniej turze, która jeszcze trwa.
+    background: Vec<Job>,
+    /// Tury, których praca w tle czeka na swoją kolej. Idą pojedynczo, bo każda korzysta z wyniku poprzedniej.
+    waiting: VecDeque<Finished>,
+}
+
+/// Zakończona tura w postaci, która może poczekać na pracę w tle.
+struct Finished {
+    ctx: Ctx,
+    said: Vec<(String, String, bool)>,
+    tools: Vec<String>,
 }
 
 fn provider_kind(spoken: &str) -> Option<ProviderKind> {
@@ -221,6 +236,40 @@ impl Session {
             models_block: None,
             id: None,
             dirty: false,
+            in_use: Vec::new(),
+            background: Vec::new(),
+            waiting: VecDeque::new(),
+        }
+    }
+
+    /// Co wtyczki robią teraz w tle, jeśli coś robią.
+    pub fn background(&self) -> Option<&str> {
+        self.background.first().map(|job| job.label.as_str())
+    }
+
+    /// Zaczyna pracę w tle dla następnej czekającej tury, jeśli nic nie trwa.
+    fn start_background(&mut self, engine: &Engine) {
+        while self.background.is_empty() {
+            let Some(turn) = self.waiting.pop_front() else { return };
+            let exchange = Exchange {
+                said: turn.said.iter().map(|(author, text, by_user)| Said { author, text, by_user: *by_user }).collect(),
+                tools: turn.tools.iter().map(String::as_str).collect(),
+            };
+            self.background = self.plugins.active().filter_map(|module| module.after_turn(engine, &turn.ctx, &exchange)).collect();
+        }
+    }
+
+    /// Nakłada na silnik wyniki pracy w tle. `wait == false`: tylko to, co już gotowe, bez czekania.
+    /// `wait == true`: czeka, aż skończy się wszystko (koniec programu, tryb liniowy).
+    pub async fn settle(&mut self, engine: &mut Engine, sink: &mut dyn SessionSink, wait: bool) {
+        loop {
+            self.start_background(engine);
+            if self.background.is_empty() || (!wait && !self.background.iter().all(Job::is_finished)) {
+                return;
+            }
+            for job in std::mem::take(&mut self.background) {
+                job.finish(engine, sink).await;
+            }
         }
     }
 
@@ -485,6 +534,7 @@ impl Session {
         let previous = self.id.take().map(|id| format!(" Poprzednia jest zapisana jako #{id}.")).unwrap_or_default();
         self.layout = Layout::Single(alias.clone());
         self.transcript.clear();
+        self.in_use.clear();
         self.dirty = false;
         self.models_block = None;
         Ok(format!("Nowa rozmowa z {}.{previous}", Self::model_label(engine, &alias)))
@@ -617,7 +667,7 @@ impl Session {
                 let status = self.plugins.active().find(|m| m.name() == "memory").map(|m| m.status(engine));
                 Ok(format!(
                     "Pamięć: {}. Dobieranie kontekstu przez model pamięci: {}, automatyczny zapis po turze: {}.\n\
-                     /memory <pytanie> szuka · /memory model <nazwa> · /memory auto on|off · /memory scout on|off",
+                     /memory <pytanie> szuka · /memory model <nazwa> · /memory auto on|off · /memory scout on|off · /memory tidy",
                     status.unwrap_or_else(|| "wtyczka wyłączona (/plugins enable memory)".into()),
                     flag(memory.scout),
                     flag(memory.auto_extract)
@@ -629,6 +679,10 @@ impl Session {
                 self.models_block = None;
                 Ok(format!("Model pamięci: {}. Zapisano w config.toml.", Self::model_label(engine, &alias)))
             }
+            ["tidy" | "porzadki"] => match self.plugins.enabled("memory") {
+                Some(memory) => memory.call(engine, sink, &self.ctx(), "memory_tidy", &json!({})).await,
+                None => Err("Wtyczka pamięci jest wyłączona (/plugins enable memory).".into()),
+            },
             [key @ ("auto" | "scout"), state] => {
                 let on = on_off(state).ok_or("Podaj on albo off.")?;
                 let (setting, what) = if *key == "auto" { ("auto_extract", "Automatyczny zapis po turze") } else { ("scout", "Dobieranie kontekstu przez model pamięci") };
@@ -703,6 +757,12 @@ impl Session {
                 &["models"],
             ),
             tool("window_single", "Wraca do jednego rozmówcy w jednym oknie.", json!({}), &[]),
+            tool(
+                "plugins_use",
+                "Przygotowuje do użycia w tej rozmowie wtyczkę z listy „czekają na użycie”. Po wywołaniu dostajesz jej narzędzia.",
+                json!({"name": {"type": "string", "description": "Nazwa wtyczki"}}),
+                &["name"],
+            ),
             tool("plugins_list", "Pokazuje Twoje wtyczki: włączone, wyłączone i ich narzędzia.", json!({}), &[]),
             tool(
                 "plugins_reload",
@@ -728,8 +788,22 @@ impl Session {
 
     fn tools(&self) -> Vec<ToolDefinition> {
         let mut tools = Self::core_tools();
-        tools.extend(self.plugins.active().flat_map(|m| m.tools()));
+        tools.extend(self.plugins.loaded(&self.in_use).flat_map(|m| m.tools()));
         tools
+    }
+
+    /// Włącza w tej rozmowie wtyczkę ładowaną na żądanie: od następnego kroku model ma jej narzędzia.
+    fn use_plugin(&mut self, name: &str) -> ToolOutcome {
+        let Some(module) = self.plugins.enabled(name) else {
+            let dormant: Vec<&str> = self.plugins.dormant(&self.in_use).into_iter().map(|(name, _)| name).collect();
+            return Err(format!("Nie ma włączonej wtyczki \"{name}\". Do użycia czekają: {}.", dormant.join(", ")));
+        };
+        let tools: Vec<String> = module.tools().into_iter().map(|t| t.name).collect();
+        let instructions = module.instructions();
+        if !self.in_use.iter().any(|used| used == name) {
+            self.in_use.push(name.to_string());
+        }
+        Ok(format!("Wtyczka {name} jest gotowa. Narzędzia: {}. {instructions}", tools.join(", ")))
     }
 
     /// Woła narzędzie wtyczki, jeśli któraś włączona je ma.
@@ -755,6 +829,7 @@ impl Session {
                 self.group(engine, &names)
             }
             "window_single" => Ok(self.single(engine)),
+            "plugins_use" => self.use_plugin(required(args, "name")?),
             "plugins_list" => Ok(self.plugins.list()),
             "plugins_reload" => Ok(self.plugins.reload()),
             "plugins_toggle" => {
@@ -785,21 +860,22 @@ impl Session {
         self.save(engine);
     }
 
-    /// Jedna tura: rozmowa, zapis, a potem praca wtyczek nad tym, co padło (np. zapis faktów przez pamięć).
+    /// Jedna tura: rozmowa i zapis. Praca wtyczek nad tym, co padło, zaczyna się w tle;
+    /// jej wynik nakłada [`settle`](Self::settle).
     async fn turn(&mut self, engine: &mut Engine, text: Option<String>, target: Option<String>, sink: &mut dyn SessionSink) {
         let start = self.transcript.len();
         self.converse(engine, text, target, sink).await;
         self.save(engine);
-        let ctx = self.ctx();
         // `/new` wywołane przez model w trakcie tury skraca rozmowę; wtedy nie ma czego podsumowywać.
         let fresh = self.transcript.get(start..).unwrap_or_default();
-        let exchange = Exchange {
-            said: fresh.iter().filter(|u| !u.tool_log).map(|u| Said { author: &u.author, text: &u.text, by_user: u.by_user }).collect(),
-            tools: fresh.iter().filter(|u| u.tool_log).flat_map(|u| u.text.lines()).collect(),
+        let finished = Finished {
+            ctx: self.ctx(),
+            said: fresh.iter().filter(|u| !u.tool_log).map(|u| (u.author.clone(), u.text.clone(), u.by_user)).collect(),
+            tools: fresh.iter().filter(|u| u.tool_log).flat_map(|u| u.text.lines().map(String::from)).collect(),
         };
-        for module in self.plugins.active() {
-            module.after_turn(engine, &ctx, &exchange, sink).await;
-        }
+        // Praca wtyczek nad tą turą (np. zapis ustaleń przez pamięć) nie zatrzymuje rozmowy.
+        self.waiting.push_back(finished);
+        self.start_background(engine);
     }
 
     /// Ponawia ostatnią wiadomość użytkownika: usuwa ją i wszystko po niej, a potem wysyła jeszcze raz.
@@ -908,12 +984,21 @@ impl Session {
             self.models_list(engine).await,
             self.layout.describe()
         ));
-        for module in self.plugins.active() {
+        for module in self.plugins.loaded(&self.in_use) {
             let status = match module.status(engine) {
                 status if status.is_empty() => String::new(),
                 status => format!(" ({status})"),
             };
             system.push_str(&format!("\n\nWtyczka {}{status}: {}", module.name(), module.instructions()));
+        }
+        // Wtyczki, które czekają, kosztują jedną linię zamiast pełnej instrukcji i opisów narzędzi.
+        let dormant = self.plugins.dormant(&self.in_use);
+        if !dormant.is_empty() {
+            let lines: Vec<String> = dormant.iter().map(|(name, about)| format!("- {name}: {about}")).collect();
+            system.push_str(&format!(
+                "\n\nWtyczki, które czekają na użycie. Gdy są potrzebne, wywołaj plugins_use z nazwą wtyczki, a dostaniesz jej narzędzia:\n{}",
+                lines.join("\n")
+            ));
         }
         if let Some(preamble) = preamble {
             system.push_str(&format!("\n\n{preamble}"));
@@ -928,8 +1013,6 @@ impl Session {
     /// Jedna odpowiedź modelu, razem z pętlą narzędzi. Zwraca `false`, gdy model zawiódł.
     async fn speak(&mut self, engine: &mut Engine, alias: &str, private: bool, brief: &str, sink: &mut dyn SessionSink) -> bool {
         let (history, user, preamble) = self.view_for(engine, alias);
-        let system = self.system_for(engine, alias, brief, preamble).await;
-        let tools = self.tools();
         sink.event(Event::Speaking { author: alias.to_string() });
         let start = Instant::now();
         let mut followup: Vec<ChatMessage> = Vec::new();
@@ -942,13 +1025,16 @@ impl Session {
         };
 
         for round in 0..=MAX_TOOL_ROUNDS {
+            // W każdej rundzie od nowa: model mógł przed chwilą włączyć wtyczkę albo zmienić konfigurację.
+            let system = self.system_for(engine, alias, brief, preamble.clone()).await;
+            let tools = self.tools();
             let request = ChatRequest {
-                system: Some(system.clone()),
+                system: Some(system),
                 history: history.clone(),
                 user: user.clone(),
                 followup: followup.clone(),
                 // W ostatniej rundzie model nie dostaje narzędzi, więc musi odpowiedzieć tekstem.
-                tools: if round < MAX_TOOL_ROUNDS { tools.clone() } else { Vec::new() },
+                tools: if round < MAX_TOOL_ROUNDS { tools } else { Vec::new() },
                 max_tokens: ANSWER_MAX_TOKENS,
                 quick: false,
             };
@@ -1019,7 +1105,15 @@ impl Session {
     fn view_for(&self, engine: &Engine, alias: &str) -> (Vec<ChatMessage>, String, Option<String>) {
         let visible: Vec<&Utterance> =
             self.transcript.iter().filter(|u| u.only_for.as_deref().is_none_or(|only| only == alias)).collect();
-        let visible = &visible[visible.len().saturating_sub(engine.config().session.history_messages)..];
+        let cut = visible.len().saturating_sub(engine.config().session.history_messages);
+        let visible = &visible[cut..];
+        // Gdy starsze wypowiedzi wypadły z okna, ich miejsce zajmuje streszczenie rozmowy pisane przez pamięć.
+        let earlier = (cut > 0)
+            .then(|| self.id.and_then(|id| engine.sessions().get(id).ok().flatten()))
+            .flatten()
+            .map(|record| record.info.summary)
+            .filter(|summary| !summary.is_empty())
+            .map(|summary| format!("Wcześniejsza część tej rozmowy nie jest już widoczna. Jej streszczenie: {summary}"));
         let is_own = |u: &Utterance| !u.by_user && !u.tool_log && u.author == alias;
 
         let mut others: Vec<&str> = self.layout.members().into_iter().filter(|m| *m != alias).collect();
@@ -1056,7 +1150,7 @@ impl Session {
             Some(last) if last.role == Role::User => turns.pop().map(|m| m.content).unwrap_or_default(),
             _ => "Kontynuuj.".to_string(),
         };
-        let preamble = tagged.then(|| {
+        let others_note = tagged.then(|| {
             format!(
                 "W tej rozmowie biorą udział też inne modele: {}. Wypowiedzi użytkownika ({}) i tych modeli dostajesz \
                  w znacznikach <message from=\"nadawca\">. Odpowiadaj tylko we własnym imieniu i nie używaj tych znaczników w odpowiedzi.",
@@ -1064,7 +1158,8 @@ impl Session {
                 engine.config().user.name
             )
         });
-        (turns, user, preamble)
+        let preamble: Vec<String> = [others_note, earlier].into_iter().flatten().collect();
+        (turns, user, (!preamble.is_empty()).then(|| preamble.join("\n\n")))
     }
 }
 

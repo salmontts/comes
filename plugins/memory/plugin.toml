@@ -4,4 +4,6 @@
 name = "memory"
 kind = "builtin"
 enabled = true
+# "always": narzędzia w każdym zapytaniu. "on_demand": model włącza wtyczkę w rozmowie, gdy jej potrzebuje.
+load = "always"
 description = "Pamięć: graf faktów, historia rozmów i mały model, który dobiera kontekst oraz zapisuje ustalenia."
