@@ -203,7 +203,7 @@ fn provider_name(kind: ProviderKind) -> &'static str {
     }
 }
 
-fn readiness_text(readiness: &Readiness) -> String {
+pub(crate) fn readiness_text(readiness: &Readiness) -> String {
     match readiness {
         Readiness::Ready => "gotowy".into(),
         Readiness::MissingApiKey(name) => format!("brak klucza API ({name})"),

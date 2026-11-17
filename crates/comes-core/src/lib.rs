@@ -5,6 +5,7 @@
 
 pub mod clock;
 mod config;
+mod diagnose;
 mod engine;
 mod extract;
 mod handoff;
@@ -20,6 +21,7 @@ pub use comes_llm::{
 };
 pub use comes_system1::{Decision, Latency, LayerReport, Outcome};
 pub use config::{default_home, Autonomy, Config, ContextConfig, MemoryConfig, RouterConfig, SessionConfig, System1Config, DEFAULT_CONFIG};
+pub use diagnose::Check;
 pub use engine::{tag_message, Answer, Context, Engine, Fact, Handoff, ProviderFactory, Said};
 pub use extract::parse_facts;
 pub use router::{Depth, Intent, Route};

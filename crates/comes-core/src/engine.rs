@@ -324,7 +324,7 @@ impl Engine {
         self.providers = Some(factory);
     }
 
-    fn provider(&self, alias: Option<&str>) -> Result<(&str, &ModelConfig, Box<dyn LlmProvider>)> {
+    pub(crate) fn provider(&self, alias: Option<&str>) -> Result<(&str, &ModelConfig, Box<dyn LlmProvider>)> {
         let (alias, model) = self.config.model(alias)?;
         let provider = match &self.providers {
             Some(factory) => factory(alias, model)?,
@@ -747,7 +747,7 @@ impl Engine {
     }
 
     /// Zapisuje, co i dokąd zostało wysłane (ADR-001).
-    fn log_outbound(&self, mut entry: serde_json::Value) -> Result<()> {
+    pub(crate) fn log_outbound(&self, mut entry: serde_json::Value) -> Result<()> {
         let Some(home) = &self.home else {
             return Ok(());
         };

@@ -22,7 +22,7 @@ Model, z którym rozmawiasz, jest samym COMES. W wiadomości systemowej dostaje 
 | `models_list`, `models_switch`, `models_alias`, `models_set_default` | Stan modeli, zmiana rozmówcy (rozmowa zostaje), ksywka, model domyślny. |
 | `models_configure` | Dodaje model do konfiguracji i otwiera zamaskowane pole na klucz API. |
 | `window_new`, `window_split`, `window_group`, `window_single` | Nowa rozmowa, drugie okno, grupa modeli. |
-| `plugins_list`, `plugins_reload`, `plugins_toggle` | Wtyczki: lista, ponowne wczytanie, włączanie i wyłączanie. |
+| `plugins_use`, `plugins_list`, `plugins_reload`, `plugins_toggle` | Wtyczki: przygotowanie do użycia w rozmowie, lista, ponowne wczytanie, włączanie i wyłączanie. |
 | `comes_manual` | Ten dokument. |
 | narzędzia wtyczek | Pamięć, pliki, eksport grafu i to, co dodadzą wtyczki zewnętrzne (niżej). |
 
@@ -44,7 +44,7 @@ To samo jest dostępne jako komendy. Wpisanie `/` otwiera podpowiedzi, Tab uzupe
 | `/group <a> <b> ...` | Kilka modeli odpowiada po kolei w jednym oknie. |
 | `/single` | Powrót do jednego rozmówcy. |
 | `@<nazwa> <treść>` | Wiadomość tylko do jednego modelu z grupy lub okna. |
-| `/memory` | Stan pamięci. `/memory <pytanie>` szuka; `/memory model <nazwa>`, `/memory auto on\|off`, `/memory scout on\|off` zmieniają ustawienia. |
+| `/memory` | Stan pamięci. `/memory <pytanie>` szuka; `/memory model <nazwa>`, `/memory auto on\|off`, `/memory scout on\|off` zmieniają ustawienia; `/memory tidy` robi porządki. |
 | `/plugins` | Lista wtyczek. `/plugins enable\|disable <nazwa>`, `/plugins reload`. |
 | `/handoff <cel> <zadanie>` | Przekazuje zadanie z kontekstem z pamięci do innego narzędzia (schowek, plik). |
 | `/help` | Lista komend. |
@@ -76,11 +76,13 @@ Modele to sekcje `[models.<alias>]` w `config.toml`. Dostawcy: `ollama` (lokalni
 
 Wtyczka to katalog z plikiem `plugin.toml` w `plugins/` w katalogu danych. COMES skanuje ten katalog przy starcie i po `/plugins reload`, bez restartu. Wyłączona wtyczka nie istnieje dla modelu: nie ma jej narzędzi ani instrukcji.
 
-| Wtyczka | Rodzaj | Co daje |
-| :--- | :--- | :--- |
-| `memory` | wbudowana | Pamięć: graf faktów, historia rozmów, mały model pamięci. |
-| `filesystem` | wbudowana | Pliki: drzewo katalogów, czytanie, szukanie, zapis i edycja. |
-| `spacelithium` | wbudowana | Eksport pamięci do Obsidiana i do JSON z podglądem HTML. |
+| Wtyczka | Rodzaj | Ładowanie | Co daje |
+| :--- | :--- | :--- | :--- |
+| `memory` | wbudowana | zawsze | Pamięć: graf faktów, historia rozmów, mały model pamięci. |
+| `filesystem` | wbudowana | na żądanie | Pliki: drzewo katalogów, czytanie, szukanie, zapis i edycja. |
+| `spacelithium` | wbudowana | na żądanie | Eksport pamięci do Obsidiana i do JSON z podglądem HTML. |
+
+Wtyczka ładowana **na żądanie** (`load = "on_demand"` w manifeście) zajmuje w zapytaniu jedną linię opisu. Gdy model jej potrzebuje, sam wywołuje `plugins_use` i od następnego kroku ma jej narzędzia do końca rozmowy. Dzięki temu nieużywane wtyczki nie kosztują tokenów w każdej turze. `load = "always"` daje narzędzia od razu.
 
 Wtyczki wbudowane mają kod w programie, a manifest je włącza, wyłącza i konfiguruje. Ich manifesty trafiają do katalogu danych przy pierwszym uruchomieniu.
 
@@ -98,11 +100,20 @@ Pamięć jest wspólna dla wszystkich modeli i trwała. Ma dwie części, obie z
 Pamięcią zarządza **mały model** wskazany w `memory.model` (w konfiguracji albo komendą `/memory model <nazwa>`):
 
 - **Przed odpowiedzią** dostaje Twoją wypowiedź i spis treści pamięci (fakty z datami, lista rozmów ze streszczeniami) i wskazuje, co pasuje znaczeniem i czasem. Dzięki temu „co ustaliliśmy wczoraj” albo „jakie mamy bugi” znajduje właściwe rzeczy bez wspólnych słów. Jeśli model pamięci nie odpowie w `memory.scout_timeout_s` sekund albo odpowie źle, pamięć dobiera kontekst wyszukiwaniem po słowach (FTS5).
-- **Po każdej turze** zapisuje nowe fakty, zadania, błędy i decyzje oraz aktualizuje streszczenie rozmowy. Wyłączenie: `/memory auto off`.
+- **Po każdej turze** zapisuje nowe fakty, zadania, błędy i decyzje, zamyka zadania, o których powiedziałeś, że są zrobione, i aktualizuje streszczenie rozmowy. Dzieje się to w tle: odpowiedź masz od razu i możesz pisać dalej, a pasek stanu pokazuje, że pamięć pracuje. Wyłączenie: `/memory auto off`.
 
 Im szybszy model pamięci, tym mniej czekania; dobrze sprawdza się mały model lokalny albo szybki model chmurowy. Model pamięci chmurowy dostaje spis treści pamięci i ostatnią wymianę zdań.
 
-Model rozmowy ma też własne narzędzia: `memory_search` (pytanie w zwykłym języku), `memory_timeline` (rozmowy i fakty z ostatnich dni albo cały zapis jednej rozmowy), `memory_expand`, `memory_save` i `memory_forget` (wymaga Twojego potwierdzenia).
+Model rozmowy ma też własne narzędzia: `memory_search` (pytanie w zwykłym języku), `memory_timeline` (rozmowy i fakty z ostatnich dni albo cały zapis jednej rozmowy), `memory_expand`, `memory_save`, `memory_update` i `memory_forget`.
+
+Porządek w pamięci:
+
+- **Zadania i błędy mają stan.** Otwarte są pokazywane modelowi przed każdą wypowiedzią; zamknięte (`memory_update` ze `status=done` albo automat po turze) znikają z tej listy, ale zostają w pamięci.
+- **Podobne węzły.** Gdy model chce zapisać coś, co brzmi jak istniejący węzeł, dostaje listę podobnych i sam decyduje, czy chodzi o to samo.
+- **Wycofanie faktu.** `memory_forget` usuwa pojedynczy fakt albo cały węzeł; jedno i drugie wymaga Twojego potwierdzenia.
+- **`/memory tidy`.** Model pamięci wskazuje węzły opisujące to samo, a Ty zatwierdzasz każde połączenie.
+
+Gdy rozmowa jest dłuższa niż okno (`session.history_messages`), miejsce starszych wypowiedzi zajmuje streszczenie rozmowy.
 
 ## Pliki
 
@@ -149,6 +160,8 @@ Katalog danych to `$COMES_HOME`, a domyślnie `~/.comes` (uprawnienia `0700`). J
 
 Katalog `plugins/` w repozytorium zawiera manifesty wtyczek wbudowanych i opis formatu.
 
+`comes doctor [model]` sprawdza na prawdziwym modelu to, na czym opiera się rozmowa: odpowiedź, wywołanie narzędzia i powrót jego wyniku, strumień oraz tryb bez rozumowania, którym pyta się model pamięci. Wysyła tylko zapytania próbne. Warto go uruchomić po dodaniu modelu.
+
 Poza rozmową istnieją polecenia dla skryptów (`comes fact`, `comes ask`, `comes graph`, `comes handoff`, `comes models` i inne); listę pokazuje `comes --help`.
 
 Decyzje architektoniczne są w [DECISIONS.md](DECISIONS.md), historia projektu w [CONVERSATION_CHRONICLE_AND_HANDOFF.md](CONVERSATION_CHRONICLE_AND_HANDOFF.md), wizja i notatki w [docs/](docs/).
@@ -158,6 +171,8 @@ Decyzje architektoniczne są w [DECISIONS.md](DECISIONS.md), historia projektu w
 - Strumieniowania odpowiedzi Claude.
 - Piaskownicy dla wtyczek zewnętrznych: działają z uprawnieniami użytkownika, a jedynym zabezpieczeniem jest zatwierdzenie.
 - Wyrażeń regularnych w `fs_search` i cofania zmian w plikach.
+- Narzędzia do uruchamiania poleceń; nie powstanie, dopóki nie ma piaskownicy.
+- Automatycznych porządków w pamięci: `/memory tidy` trzeba uruchomić samemu.
 - Rozmowy przez demona (`comes serve`); rozmowa działa tylko w jednym procesie.
 - Dostawców innych niż Ollama, Anthropic i Gemini.
 - Tabel i linków w formatowaniu odpowiedzi; są pokazywane tak, jak przyszły.

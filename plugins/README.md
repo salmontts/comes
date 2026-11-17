@@ -25,6 +25,7 @@ name = "pogoda"
 kind = "external"
 description = "Pogoda dla podanego miasta."
 instructions = "Używaj, gdy użytkownik pyta o pogodę."
+load = "always"            # albo "on_demand": model włącza wtyczkę w rozmowie, gdy jej potrzebuje
 command = "./run"          # względem katalogu wtyczki; można też podać program z PATH i args
 args = []
 timeout_s = 30

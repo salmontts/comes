@@ -108,6 +108,12 @@ enum Command {
     },
     /// Pokazuje decyzję routera dla podanego tekstu. Niczego nie wykonuje.
     Route { text: String },
+    /// Sprawdza na prawdziwych modelach to, na czym opiera się rozmowa: odpowiedź, narzędzia, strumień
+    /// i tryb bez rozumowania. Wysyła tylko zapytania próbne.
+    Doctor {
+        /// Alias modelu. Bez niego sprawdzane są wszystkie skonfigurowane.
+        model: Option<String>,
+    },
     /// Mierzy czas decyzji routera na zestawie przykładowych zdań.
     Bench {
         /// Ile razy powtórzyć cały zestaw.
@@ -298,6 +304,18 @@ fn main() -> Result<()> {
                 _ => print_handoff(&done["result"]),
             }
         }
+        Command::Doctor { model } => {
+            return match core {
+                Core::InProcess(engine, runtime) => {
+                    if runtime.block_on(doctor(&engine, model.as_deref()))? {
+                        // Kod wyjścia mówi skryptom, że któryś gotowy model nie przeszedł.
+                        std::process::exit(1);
+                    }
+                    Ok(())
+                }
+                Core::Daemon(_) => bail!("comes doctor sprawdza modele we własnym procesie; zatrzymaj `comes serve`"),
+            };
+        }
         Command::Bench { runs } => bench(&mut core, runs)?,
         Command::Sandbox { action } => match action {
             SandboxAction::Status => {
@@ -370,6 +388,35 @@ fn main() -> Result<()> {
         Command::Path | Command::Serve => unreachable!("obsłużone wcześniej"),
     }
     Ok(())
+}
+
+/// Wypisuje wynik sprawdzenia modeli. Zwraca `true`, gdy któryś gotowy model nie przeszedł.
+async fn doctor(engine: &Engine, only: Option<&str>) -> Result<bool> {
+    let config = engine.config();
+    let aliases: Vec<String> = match only {
+        Some(spoken) => vec![config.resolve_model(spoken).map(String::from).with_context(|| format!("nie znam modelu \"{spoken}\""))?],
+        None => config.models.keys().cloned().collect(),
+    };
+    let mut failed = false;
+    for alias in aliases {
+        let model = &config.models[&alias];
+        let place = if model.provider.is_cloud() { "chmura" } else { "lokalnie" };
+        let memory = if alias == config.memory_model() { ", model pamięci" } else { "" };
+        println!("{alias} ({}, {place}{memory})", model.model);
+        let checks = engine.diagnose(&alias).await?;
+        let ready = checks.first().is_some_and(|check| check.ok);
+        for check in &checks {
+            let mark = if check.ok { "✓" } else { "✗" };
+            println!("  {mark} {:<22} {:>5.1} s  {}", check.name, check.elapsed.as_secs_f64(), check.detail);
+        }
+        if !ready {
+            println!("  (pominięty: model nie jest gotowy)");
+        }
+        // Model bez klucza to stan konfiguracji, a nie usterka; wskazany wprost musi jednak działać.
+        failed |= checks.iter().any(|check| !check.ok) && (ready || only.is_some());
+        println!();
+    }
+    Ok(failed)
 }
 
 fn serve(home: &Path) -> Result<()> {

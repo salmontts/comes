@@ -287,6 +287,38 @@ Metryki mierzone od Etapu 1 (RSS w spoczynku, czas startu, latencja decyzji Syst
 
 ---
 
+## ADR-015: Praca pamięci w tle, higiena pamięci, wtyczki na żądanie, `comes doctor`
+
+**Źródło:** propozycje po przebudowie z ADR-014, przyjęte przez Adriana 16.11.2026 („masz pełnomocnictwo”).
+
+**Praca w tle:**
+- `Module::after_turn` nie wykonuje już pracy, tylko zwraca `Job`: zadanie `tokio` z zapytaniem do modelu (nie potrzebuje silnika) i funkcję, która nakłada wynik na silnik. `Session::settle` nakłada gotowe wyniki, gdy silnik jest wolny. Okno woła je przed każdym oczekiwaniem na klawisz; tryb liniowy i wyjście z programu czekają na koniec.
+- Tury idą do pracy w tle pojedynczo, bo konsolidacja każdej korzysta ze streszczenia zapisanego przez poprzednią.
+- Skaut (wybór kontekstu przed odpowiedzią) zostaje synchroniczny: odpowiedź go potrzebuje.
+
+**Higiena pamięci:**
+- Węzły rodzaju `Task` i `Bug` mają właściwość `status` (`open` domyślnie, `done`). Otwarte trafiają do kontekstu przed każdą wypowiedzią. Zamyka je model (`memory_update`) albo konsolidacja (pole `done` w odpowiedzi modelu pamięci).
+- `memory_save` przed utworzeniem nowego węzła szuka podobnych (co najmniej trzy czwarte słów krótszej nazwy powtarza się w dłuższej, z tolerancją odmiany) i zwraca je modelowi zamiast zapisywać. Decyduje model: ta sama nazwa albo `new=true`. Program sam niczego nie łączy na podstawie podobieństwa.
+- Wyjątek: w konsolidacji, gdzie nie ma modelu w pętli, nazwa z dokładnie tych samych słów (inna kolejność, odmiana, wielkość liter) wskazuje na istniejący węzeł. Krótkie słowa i liczby muszą być identyczne, więc „Wydanie 1.0” i „Wydanie 1.1” to różne węzły.
+- `memory_forget` usuwa także pojedynczy fakt (`GraphStore::remove_edge`). `memory_update` zmienia status, nazwę (`rename_node`, z zachowaniem dat) i właściwości.
+- `/memory tidy`: model pamięci proponuje połączenia węzłów, użytkownik zatwierdza każde. Połączenie przenosi krawędzie i brakujące właściwości, a potem usuwa wchłonięty węzeł. Uruchamiane ręcznie; automatu nie ma.
+
+**Wtyczki na żądanie:** manifest ma `load = "always" | "on_demand"`. Bez wpisu: pamięć zawsze, pozostałe wbudowane na żądanie, zewnętrzne zawsze. Wtyczka na żądanie jest w wiadomości systemowej jedną linią; model włącza ją narzędziem `plugins_use` i od następnej rundy ma jej narzędzia do końca rozmowy. Wiadomość systemowa i lista narzędzi są liczone w każdej rundzie pętli. Pomiar na lokalnym `qwen3.8`: ta sama jednowyrazowa tura kosztuje 3402 tokeny wejścia zamiast 4653 (o 27% mniej).
+
+**Streszczenie zamiast ucinania:** gdy starsze wypowiedzi wypadają z okna `history_messages`, do wiadomości systemowej trafia streszczenie rozmowy pisane przez pamięć.
+
+**`comes doctor`:** `Engine::diagnose` sprawdza na prawdziwym modelu gotowość, odpowiedź, wywołanie narzędzia, powrót wyniku narzędzia, strumień i tryb bez rozumowania. Model, który nie jest gotowy, jest pomijany; wskazany wprost musi przejść. Wysyłane są tylko zapytania próbne.
+
+**Zweryfikowane:** 143 testy. Na żywo na lokalnym `qwen3.8`: `comes doctor` (wszystkie kroki), pomiar tokenów, samodzielne włączenie wtyczki plików przez model, praca pamięci w tle w prawdziwym oknie (druga wiadomość wysłana w trakcie zapisu), zamknięcie błędu i streszczenie rozmowy w bazie, `/memory tidy`.
+
+**Nie zweryfikowane:** `comes doctor` na modelach chmurowych (nie mam kluczy); to właśnie nim Adrian może sprawdzić ścieżki Gemini i Claude.
+
+**Znane słabości:** model rozmowy w próbie zapisał nazwy węzłów po angielsku mimo rozmowy po polsku; prompty każą teraz zostawiać nazwy w języku rozmowy, ale nie sprawdziłem jeszcze skutku. Podstawowy koszt tury to nadal około 3,4 tys. tokenów (14 narzędzi rdzenia i 6 pamięci).
+
+**Odłożone z listy propozycji:** piaskownica dla wtyczek zewnętrznych (a z nią narzędzie do uruchamiania poleceń), lista modeli pobierana od dostawcy, Shift+Enter i tabele w oknie, pamiętanie połamanych linii, miernik jakości pamięci, usunięcie `comes-system1`.
+
+---
+
 ## Porządek
 
 - Projekt przeniesiony do `~/claude/comes/` (dokumenty wcześniej wskazywały `~/.gemini/antigravity/scratch/comes/`).

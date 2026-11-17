@@ -76,7 +76,8 @@ Zasady:\n\
 gdy użytkownik ją przyjął albo potwierdził; zapisz wtedy samo ustalenie.\n\
 2. Zapisuj trwałe fakty o użytkowniku i jego projektach, decyzje, otwarte zadania i błędy do naprawy. \
 Zadanie: relacja has_task, obiekt rodzaju Task. Błąd: relacja has_bug, obiekt rodzaju Bug. Decyzja: relacja decided, obiekt rodzaju Decision. \
-Podmiotem jest projekt albo obszar, którego dotyczą. Nazwa zadania, błędu i decyzji to kilka słów, zrozumiałych bez rozmowy.\n\
+Podmiotem jest projekt albo obszar, którego dotyczą. Nazwa zadania, błędu i decyzji to kilka słów, zrozumiałych bez rozmowy, \
+w języku, w którym mówi użytkownik; po angielsku są tylko relacje i rodzaje.\n\
 3. Każdy fakt jest atomowy i zrozumiały sam: bez zaimków typu „to”, „tamto”. Powitania, podziękowania i pytania nie tworzą faktów. \
 Nie zapisuj tego, co jest na liście „Już zapisane”, ani własnych domysłów. \
 Gdy użytkownik tylko o coś pyta albo prosi o przypomnienie, facts jest pustą listą: to, co model odpowiedział z pamięci, już w niej jest.\n\
@@ -654,7 +655,8 @@ impl Module for MemoryModule {
          memory_timeline pokazuje rozmowy i fakty z ostatnich dni albo cały zapis jednej rozmowy; memory_expand pokazuje węzeł z powiązaniami. \
          Zanim powiesz, że czegoś nie pamiętasz, sprawdź memory_timeline. \
          Fakty, zadania i decyzje z rozmowy pamięć zapisuje po każdej turze sama. memory_save służy do zapisu na wyraźną prośbę \
-         użytkownika: jeden fakt to jedno wywołanie, nazwy krótkie i w formie podstawowej, relacja po angielsku w snake_case. \
+         użytkownika: jeden fakt to jedno wywołanie, nazwy krótkie, w formie podstawowej i w języku rozmowy (nie tłumacz ich); \
+         po angielsku są tylko relacja (snake_case) i rodzaj. \
          Używaj nazw, które już są w pamięci, zamiast tworzyć nowe na to samo. Nie zapisuj własnych domysłów. \
          Gdy zadanie jest zrobione albo błąd naprawiony, zamknij je przez memory_update ze status=done. \
          Gdy coś przestało być prawdą, wycofaj ten fakt przez memory_forget; cały węzeł usuwaj tylko na wyraźną prośbę."

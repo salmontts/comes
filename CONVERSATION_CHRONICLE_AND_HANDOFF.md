@@ -166,4 +166,6 @@ Model przejmujący tę rozmowę powinien zweryfikować poniższe kwestie technic
 
 **Przebudowa po testach bojowych (16.11.2026, ADR-014):** pamięć z małym modelem (wybór kontekstu po znaczeniu i czasie, zapis ustaleń i streszczenie po każdej turze), znaczniki czasu w grafie, historia rozmów w SQLite bez nadpisywania, wtyczki z `plugin.toml` (wbudowane i zewnętrzne z zatwierdzaniem), wtyczki `filesystem` i `spacelithium`, `/retry`, przebudowane okno (zawijanie pola, kursor, szerokość Unicode, Markdown). Sprawdzone testami i na żywo na lokalnym `qwen3.8`.
 
-**Następny krok:** test Adriana z szybkim modelem pamięci (np. Gemini Flash przez `/memory model`), ocena okna i eksportów. Otwarte: piaskownica dla wtyczek zewnętrznych, strumieniowanie Claude.
+**Dalsze poprawki (16–17.11.2026, ADR-015):** zapis ustaleń w tle, stany zadań i błędów, ochrona przed duplikatami, wycofywanie faktów, `/memory tidy`, wtyczki ładowane na żądanie (27% mniej tokenów w prostej turze), streszczenie w miejsce uciętej rozmowy, `comes doctor`.
+
+**Następny krok:** Adrian uruchamia `comes doctor` na Gemini, żeby sprawdzić ścieżki chmurowe, i testuje pamięć z szybkim modelem (`/memory model`). Odłożone: piaskownica dla wtyczek, lista modeli od dostawcy, ulepszenia okna, miernik jakości pamięci.
