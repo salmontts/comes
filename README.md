@@ -1,186 +1,160 @@
 # COMES
 
-Lokalny orkiestrator modeli AI z własną pamięcią, pisany w Rust. Jeden program w terminalu: rozmawiasz z wybranym modelem (lokalnym albo chmurowym), a COMES pamięta fakty i wcześniejsze rozmowy, przełącza modele, pozwala im rozmawiać ze sobą i pracuje na plikach.
+Local-first multi-model AI orchestrator with temporal graph memory, written in Rust.
 
-**Stan: wczesna wersja, w budowie.** Działa rozmowa w oknie terminala, zarządzanie modelami i kluczami z poziomu rozmowy, pamięć z małym modelem, historia rozmów oraz wtyczki. Reszta jest opisana w sekcji „Czego jeszcze nie ma”.
+COMES compiles to a single ~10 MB native binary with zero Python or Node runtime dependencies. Talk to local models (Ollama, LM Studio, `llama.cpp`) and cloud providers (Anthropic Claude, Google Gemini, OpenAI, OpenRouter, DeepSeek, Groq) inside one terminal interface, hot-swap models mid-conversation, run parallel multi-model deliberations (`/council`) or isolated `git worktree` coding duels (`/arena`), and expose the shared temporal SQLite knowledge graph as an MCP server (`comes mcp-serve`)—all backed by macOS Seatbelt sandboxing (`sandbox-exec`), reversible cloud pseudonymization (**Privacy Veil**), and byte-level outbound auditing (`outbound.log` + live web observatory).
 
-## Budowanie i uruchomienie
+> Polish documentation: [docs/README.pl.md](docs/README.pl.md) · Architecture Decision Records (ADR-001..017): [DECISIONS.md](DECISIONS.md) · Reproducible token/latency benchmark: [scripts/bench/README.md](scripts/bench/README.md)
+
+> [!WARNING]
+> **Status: v0.3.0 — testing phase (alpha).** COMES is a working prototype, not a finished product. Core paths are covered by 188 tests and verified end-to-end on a local `qwen3.8` (Ollama) on macOS / Apple Silicon, but it has not been battle-tested by other users yet. Expect rough edges and breaking changes. Bug reports and feedback are welcome.
+
+---
+
+## Why COMES Exists
+
+COMES was engineered after a real-world local agent failure documented in [docs/HERMES_POSTMORTEM.md](docs/HERMES_POSTMORTEM.md), where dumping raw tool schemas and unpruned state inflated a single turn to ~50.2k context tokens and stalled local Apple Silicon inference for 25 minutes before crashing.
+
+COMES enforces four hard architectural invariants:
+
+1. **Prefix-Invariant Prompts for KV-Cache Reuse ([ADR-016](DECISIONS.md)):** System instructions contain zero volatile fields (no timestamps, node counters, or shifting summaries). Turn timestamps and newly activated graph facts are attached strictly once inside an incremental `<kontekst>` block on the user turn. Every subsequent request shares an identical byte-for-byte prefix—cutting measured multi-turn prompt prefill across turns 2–6 on local `qwen3.8` (Ollama) from **42.4 s down to 9.4 s** (64%–98% KV-cache hit rate) while unlocking native `cache_control` discounts on Claude.
+2. **Bounded Graph Activation & On-Demand Tool Loading ([ADR-003](DECISIONS.md), [ADR-015](DECISIONS.md)):** Memory lives in an in-memory `petgraph` backed by SQLite + FTS5. Only a spreading-activation subgraph within a strict token budget reaches the LLM. Dormant `on_demand` plugins cost a single line until activated via `plugins_use`. Measured through a transparent HTTP proxy ([scripts/bench/](scripts/bench/README.md)), COMES ships **20 tools in 7.9 KB** of JSON schemas (+ 3.5k-char system prompt) vs **32.7 KB** (+ 9.4k-char system prompt) for 19 tools in Hermes (**4.1× smaller schema payload**).
+3. **Bitemporal Graph Memory (`supersedes`, Time-Travel & Dream Consolidation):** When an architectural decision or single-valued fact changes (e.g., migrating from Postgres to SQLite or replacing UTM with Seatbelt), COMES marks the old edge with `superseded_at` and `superseded_by` instead of leaving contradictory active edges or erasing history. Superseded facts are excluded from active spreading activation so they never poison current prompts, `memory_asof` / `comes timeline --as-of|--diff` reconstructs exact historical graph snapshots and diffs, `memory_profile` synthesizes user preferences locally, and `/dream` (`comes dream`) audits functional contradictions, bridges disconnected knowledge islands with `Insight` nodes, and writes a morning `Digest`.
+4. **Defense-in-Depth & Privacy Veil ([ADR-001](DECISIONS.md), [ADR-013](DECISIONS.md), [ADR-017](DECISIONS.md)):** API keys are typed exclusively into a masked TUI prompt (`0600` `.env`) and never traverse model context. Before any cloud call, **Privacy Veil** deterministically pseudonymizes secrets, API tokens, emails, `/Users/<name>` paths, non-loopback IPs, and Luhn-valid card numbers into cache-stable `[VEIL:KIND_xxxxxx]` tags (FNV-1a) and unmasks streamed replies and tool arguments locally. Shell commands, `/arena` patch verification, and **ToolForge** synthesized tools run inside macOS `/usr/bin/sandbox-exec`. Every packet sent off-machine is recorded (in veiled form) in `outbound.log` and inspectable live via `comes serve --web`.
+
+---
+
+## Comparison with Existing Tools
+
+Grounded strictly in repository code and measured behavior:
+
+| Capability | COMES | Hermes Agent | OpenCode | OpenClaw | Herdr | Honcho |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| **Core runtime & disk footprint** | Single Rust binary (~10 MB) | Python + bundled runtimes (~2.6 GB in `~/.hermes`) | Go / TypeScript TUI | TypeScript / Node daemon + chat gateways | Multi-model chat client | Memory service & SDK (Python/TS + hosted/DB server) |
+| **Cross-model persistent memory** | Local `petgraph` + SQLite + FTS5 + background small-model hippocampus | Flat `USER.md` / `SOUL.md` + SQLite chat log | Project files (`AGENTS.md`) & session state | Markdown notes & session memory | Shared conversation thread | Dialectic user representation (cloud / self-hosted DB) |
+| **Contradiction & fact evolution** | Bitemporal `supersedes` + `memory_asof` time-travel + `/dream` consolidation (`Insight` / `Digest`) | Overwrites profile text | No temporal knowledge graph | No temporal knowledge graph | No temporal knowledge graph | Yes (evolving user/peer representation) |
+| **KV-cache prefix invariance** | Guaranteed append-only prefix (measured 42.4 s → 9.4 s prefill) | Mutable system prompt | Provider prompt caching | Plugin-dependent | Not targeted | N/A (memory layer) |
+| **First-turn tool schema payload** | **7.9 KB** (`on_demand` plugins lazy-loaded) | **32.7 KB** (all schemas upfront) | Medium–Large (coding + LSP tools) | Large (channels & skills) | Minimal | N/A |
+| **Multi-model collaboration** | `/model` hot-swap, `/split`, `/talk` (`⇄`), `/group`, `/council` (blind fan-out), `/arena` (`git worktree` code duel) | Single active model + subagents | Primary model + task subagents | Agent routing across channels | Multi-model group chat | Multi-agent shared session store |
+| **OS sandbox, tool synthesis & privacy** | macOS Seatbelt (`shell`, `/arena`, `toolforge`) + reversible **Privacy Veil** + `outbound.log` + Web UI | Skill self-authoring, prompt confirm or `--yolo` (no kernel sandbox / PII veil) | Tool permission prompts | Host permissions / optional Docker | No local shell execution | No local shell execution |
+| **MCP ecosystem role** | Both MCP **client** (`kind = "mcp"`) and **server** (`comes mcp-serve` shares temporal graph) | MCP client | MCP client | MCP client / skills | None | MCP server / API |
+| **Where alternatives lead** | Fewer turnkey integrations; Seatbelt sandbox is macOS-only | Broad prebuilt skill catalog (browser, media, messaging) | 75+ provider presets, deep LSP & IDE integration | Native messaging bridges (Telegram, Discord, Slack) | Lightweight zero-config multi-chat | Turnkey hosted API for multi-user SaaS apps |
+
+---
+
+## Quick Start
 
 ```bash
 cargo build --release
 ./target/release/comes
 ```
 
-Samo `comes` otwiera okno rozmowy. `comes chat --plain` uruchamia tryb liniowy (bez okna), który włącza się też sam, gdy wejście lub wyjście nie jest terminalem.
+Common invocations:
 
-## Rozmowa
+```bash
+comes                        # Launch full-screen Ratatui TUI
+comes chat --plain           # Line-mode REPL (auto-selected in pipes and scripts)
+comes doctor                 # Verify readiness, tool loop, SSE streaming & quick mode across models
+comes serve --web            # Start Unix-socket IPC daemon + local web observatory on 127.0.0.1:7780
+comes mcp-serve              # Run stdio MCP server (e.g. `claude mcp add comes -- comes mcp-serve`)
+comes timeline --as-of -7d   # Reconstruct historical graph snapshot (or `--diff -14d --to now`)
+comes dream                  # Run offline/local graph consolidation (conflicts, Insights, Digest)
+comes status                 # Show daemon, graph node/edge counts, and active models
+```
 
-Model, z którym rozmawiasz, jest samym COMES. W wiadomości systemowej dostaje swoją tożsamość, listę modeli ze stanem gotowości, instrukcje włączonych wtyczek i narzędzia. Twoich zdań nikt nie zgaduje po słowach kluczowych: model sam decyduje, czy użyć narzędzia, i może to robić kilka razy w jednej wypowiedzi.
+On first launch, COMES creates `~/.comes` (permissions `0700`, override via `$COMES_HOME`) with a documented `config.toml`, `graph.db`, and default plugin manifests.
 
-Czas wysłania i to, co pamięć dobrała do Twojej wypowiedzi, dochodzą na jej początku, w bloku `<kontekst>`. Blok zostaje w rozmowie bez zmian i podaje tylko to, czego model jeszcze nie dostał. Dzięki temu każde zapytanie zaczyna się dokładnie tak jak poprzednie, a model (lokalny albo u dostawcy) nie przetwarza całej rozmowy od nowa, tylko jej nowy koniec. Pod odpowiedzią widać, ile tokenów wejścia przyszło z pamięci podręcznej modelu.
+---
 
-| Narzędzia modelu | Co robią |
+## Interactive TUI & Multi-Model Workflows
+
+Type natural language in any language, or type `/` to open the live command palette (`Tab` autocompletes commands, model aliases, and plugin names):
+
+| Command | Behavior |
 | :--- | :--- |
-| `models_list`, `models_switch`, `models_alias`, `models_set_default` | Stan modeli, zmiana rozmówcy (rozmowa zostaje), ksywka, model domyślny. |
-| `models_configure` | Dodaje model do konfiguracji i otwiera zamaskowane pole na klucz API. |
-| `window_new`, `window_split`, `window_group`, `window_single` | Nowa rozmowa, drugie okno, grupa modeli. |
-| `plugins_use`, `plugins_list`, `plugins_reload`, `plugins_toggle` | Wtyczki: przygotowanie do użycia w rozmowie, lista, ponowne wczytanie, włączanie i wyłączanie. |
-| `comes_manual` | Ten dokument. |
-| narzędzia wtyczek | Pamięć, pliki, eksport grafu i to, co dodadzą wtyczki zewnętrzne (niżej). |
+| `/models`, `/model <alias>` | Check model readiness; hot-swap the active model while keeping full conversation & tool history. |
+| `/council [a+b+...] <question>` | **Parallel Council:** queries multiple models concurrently on the same graph snapshot (blindly, preventing groupthink), then streams a synthesized Markdown comparison table and executive verdict. |
+| `/arena [a+b] [--verify <cmd>] <task>` | **Worktree Engineering Arena:** models propose patches concurrently; each patch is applied in an isolated `git worktree`, tested under macOS Seatbelt, scored by a judge on real `git diff` + test output, and applied only after user confirmation. |
+| `/dream [--dry-run]` | **Dream Consolidation:** deterministic graph topology audit (functional conflicts, isolated clusters, stale tasks) + local memory-model synthesis creating cross-project `Insight` bridge nodes and a morning `Digest`. |
+| `/split <alias>`, `/talk <alias>`, `/next` | Side-by-side independent pane, or linked model-to-model dialogue (`⇄`) bounded by `session.ai_turns`. |
+| `/group <a> <b> ...`, `/single` | Sequential multi-model round-table in one pane; return to single-model mode. |
+| `@<alias> <message>` | Address a specific model inside a group or split layout. |
+| `/key <provider\|alias> [model-id]` | Enter an API key in a masked input box (`0600` `.env`); adds the model to `config.toml` if new. |
+| `/alias <model> <nickname>`, `/default <model>` | Persist custom model nicknames and startup default in `config.toml`. |
+| `/new [alias]`, `/resume [list\|id]`, `/retry` | Start a clean session (previous sessions remain in SQLite), restore any past session, or retry after error/`Esc`. |
+| `/memory [query]`, `/memory tidy` | Inspect memory settings (`model`, `auto`, `scout`), run semantic/FTS search, or merge duplicate nodes with confirmation. |
+| `/plugins`, `/secret <ENV_NAME>` | List, `enable`, `disable`, or hot-`reload` plugins; store masked secrets for MCP servers. |
+| `/handoff <target> <task>` | Deterministically distill relevant graph facts + task into clipboard, file, or `stdout`. |
 
-To samo jest dostępne jako komendy. Wpisanie `/` otwiera podpowiedzi, Tab uzupełnia komendę i jej argumenty.
+The TUI renders streaming Markdown in real time—including **GFM tables** with column alignment (`:---`, `:---:`, `---:`), inline code/emphasis, and multi-line cell wrapping calculated in terminal display columns (`unicode-width`).
 
-| Komenda | Skutek |
-| :--- | :--- |
-| `/models` | Modele i ich stan. |
-| `/model <nazwa>` | Zmienia rozmówcę. Rozmowa trwa dalej, nowy model widzi wcześniejsze wypowiedzi i wyniki narzędzi. |
-| `/new [model]` | Nowa, pusta rozmowa. Poprzednia zostaje w historii. |
-| `/resume` | Przywraca ostatnią inną rozmowę, także gdy w bieżącej coś już padło. |
-| `/resume list`, `/resume <numer>` | Lista zapisanych rozmów; wczytanie wskazanej. |
-| `/retry` | Ponawia ostatnią wiadomość po błędzie modelu albo po przerwaniu klawiszem Esc. Pytanie nie dubluje się w rozmowie. |
-| `/key <dostawca\|model> [nazwa-modelu]` | Klucz API w zamaskowanym polu. Dodaje model, jeśli go nie ma, np. `/key gemini <nazwa-modelu>`. |
-| `/alias <model> <ksywka>` | Ksywka dla modelu, zapisana w `config.toml`. |
-| `/default <model>` | Model, z którym rozmowa zaczyna się następnym razem. |
-| `/split <model>` | Drugie, niezależne okno obok. |
-| `/talk <model>` | Drugie okno, w którym modele rozmawiają ze sobą. `/next` uruchamia kolejną rundę. |
-| `/group <a> <b> ...` | Kilka modeli odpowiada po kolei w jednym oknie. |
-| `/single` | Powrót do jednego rozmówcy. |
-| `@<nazwa> <treść>` | Wiadomość tylko do jednego modelu z grupy lub okna. |
-| `/memory` | Stan pamięci. `/memory <pytanie>` szuka; `/memory model <nazwa>`, `/memory auto on\|off`, `/memory scout on\|off` zmieniają ustawienia; `/memory tidy` robi porządki. |
-| `/plugins` | Lista wtyczek. `/plugins enable\|disable <nazwa>`, `/plugins reload`. |
-| `/secret <NAZWA>` | Wartość dla wtyczki (np. token serwera MCP) w zamaskowanym polu. Trafia do `.env`, model jej nie widzi. |
-| `/handoff <cel> <zadanie>` | Przekazuje zadanie z kontekstem z pamięci do innego narzędzia (schowek, plik). |
-| `/help` | Lista komend. |
-| `/copy`, `/clear`, `/start`, `/quit` | Tylko w oknie: kopiuje ostatnią odpowiedź, czyści ekran, pokazuje baner, kończy. |
+---
 
-### Okno
+## Providers & Configuration (`~/.comes/config.toml`)
 
-- **Pole wpisywania** zawija długi tekst i rośnie do sześciu linii; dłuższy szkic przewija się w środku pola.
-- **Kursor:** strzałki w lewo i w prawo, Home, End, Delete i Backspace działają w środku tekstu. Alt ze strzałką skacze o słowo, Ctrl+W usuwa słowo, Ctrl+U i Ctrl+K usuwają do początku i do końca.
-- **Strzałki w górę i w dół** chodzą po liniach szkicu, a na jego brzegu przywołują wcześniej wysłane wiadomości.
-- **Enter** wysyła, **Esc** przerywa odpowiedź albo czyści szkic, **Ctrl+C** kończy. Gładzik i PgUp/PgDn przewijają rozmowę.
-- **Odpowiedzi** są formatowane: `**pogrubienie**`, `*kursywa*`, `` `kod` ``, nagłówki `#`, bloki kodu, listy i cytaty. Szerokość linii liczy się w kolumnach terminala, więc emoji nie rozpychają ramki.
-- Okno przechwytuje mysz, więc tekst zaznacza się z wciśniętym klawiszem Option (w niektórych terminalach Shift).
+COMES ships native streaming SSE adapters in `comes-llm` for four provider families:
 
-Odpowiedzi modeli lokalnych (Ollama) i Gemini pojawiają się na bieżąco. Odpowiedzi Claude pojawiają się w całości.
+- **`ollama` / `local`** — Local Ollama daemon (`http://localhost:11434`) or any local OpenAI-compatible server (`provider = "local"` with `base_url` for LM Studio, `llama.cpp`, `vllm`). Automatically disables reasoning tokens (`quick` mode) on background memory calls.
+- **`anthropic`** — Native Messages API with full SSE streaming (`text_delta`, `input_json_delta`, multi-chunk `thinking` + `signature_delta`) and automatic `cache_control` breakpoints.
+- **`gemini`** — Native Gemini API with SSE streaming, tool calling, and cached token accounting.
+- **`openai`** — OpenAI (`max_completion_tokens` aware) and any OpenAI-compatible cloud endpoint via `base_url` + `api_key_env` (OpenRouter, DeepSeek, Groq, Together, Mistral).
 
-Gdy modele rozmawiają ze sobą, a Ty zaczniesz pisać, czekają z kolejną turą, aż wyślesz wiadomość. Liczbę automatycznych odpowiedzi na jedną Twoją wiadomość ogranicza `session.ai_turns`.
+---
 
-## Modele i klucze
+## Built-in Plugins, MCP Client & Web Observatory
 
-Modele to sekcje `[models.<alias>]` w `config.toml`. Dostawcy: `ollama` (lokalnie), `anthropic`, `gemini`.
+Plugins live in `~/.comes/plugins/<name>/plugin.toml` and hot-reload via `/plugins reload`:
 
-- **Klucz API** wpisuje się tylko w zamaskowanym polu okna: komendą `/key` albo gdy model wywoła `models_configure`. Trafia do pliku `.env` w katalogu danych (uprawnienia `0600`). Nie przechodzi przez rozmowę z modelem i nie trafia do `config.toml` ani do `outbound.log`.
-- Zmienna środowiskowa o tej samej nazwie (`ANTHROPIC_API_KEY`, `GEMINI_API_KEY`) ma pierwszeństwo przed plikiem.
-- **Dodanie modelu chmurowego** wymaga potwierdzenia jednym klawiszem. Model chmurowy dostaje Twoje wiadomości i to, co dobrała pamięć; każde takie zapytanie jest zapisywane w `outbound.log`.
-- **Modele lokalne z rozumowaniem** (np. `qwen3`) potrafią długo myśleć przed odpowiedzią. Wpis `effort = "low"` albo `effort = "none"` w sekcji modelu skraca ten czas.
-- **Pamięć podręczna u dostawcy.** Ollama i Gemini zapamiętują powtarzający się początek zapytania same. Claude dostaje w każdym zapytaniu rozmowy prośbę o zapamiętanie (`cache_control`), więc kolejne tury płacą za powtórzoną część ułamek ceny.
+- **`memory` (`always`)** — `memory_search` (time- and meaning-aware scout + FTS5 fallback), `memory_timeline`, `memory_expand`, `memory_profile` (deterministic portrait + dialectic Q&A over `supersedes` history), `memory_asof` (bitemporal snapshot at timestamp `at` and graph diff between `from`..`to`), `memory_save`, `memory_update`, `memory_forget`.
+- **`dream` (`on_demand`)** — `memory_dream` consolidates the knowledge graph: detects conflicting active edges on functional relations, identifies disconnected islands of knowledge, links distant domains via `Insight` nodes, and persists a `Digest` node (with deterministic offline fallback).
+- **`filesystem` (`on_demand`)** — `fs_tree`, `fs_read`, `fs_search` (literal or `regex: true`), `fs_write`, `fs_edit`, `fs_undo` (reverts session edits newest-first and refuses to clobber external modifications). Guards secret paths and requires confirmation on every write.
+- **`shell` (`on_demand`)** — `shell` command runner under macOS Seatbelt (`/usr/bin/sandbox-exec`): read-only outside `cwd` and `/tmp`, blocks `~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.kube`, `Library/Keychains`, `*.env`, and `$COMES_HOME`, disables IP networking by default (`network = false`), strips secret environment variables, and kills the entire process group on timeout.
+- **`toolforge` (`on_demand`, [ADR-017](DECISIONS.md))** — `toolforge_forge` lets models synthesize reusable JSON-stdio tools in Python or `/bin/sh`. Every candidate tool must pass declared test cases inside a strict `(deny network*)` Seatbelt sandbox (no `~`, no `$COMES_HOME`, writes confined to scratch `work/`) before being installed as `plugins/forge-<name>` (disabled until explicit `plugins_toggle` confirmation).
+- **`spacelithium` (`on_demand`)** — Exports the knowledge graph to an Obsidian Markdown vault (`graph_export_obsidian`) or a zero-dependency 2D/3D HTML viewer (`graph_export_spacelithium`).
+- **External & MCP Client/Server (`kind = "external"` | `"mcp"`, `comes mcp-serve`)** — Connect JSON-over-stdio scripts or MCP servers (`2025-06-18`, pagination, FNV-1a `.approved.json` fingerprinting), or run `comes mcp-serve` to expose COMES's temporal graph (`memory_*`, `comes_context`, `comes_ask`) as an MCP server for Claude Code, Gemini CLI, or Cursor.
 
-## Wtyczki
+### Live Web Observatory (`comes serve --web`)
 
-Wtyczka to katalog z plikiem `plugin.toml` w `plugins/` w katalogu danych. COMES skanuje ten katalog przy starcie i po `/plugins reload`, bez restartu. Wyłączona wtyczka nie istnieje dla modelu: nie ma jej narzędzi ani instrukcji.
+Running `comes serve --web` (default `http://127.0.0.1:7780`, configurable via `--port`) exposes a read-only, CSP-locked local dashboard with zero external CDN requests:
+1. **2D / 3D Live Memory Graph & Time-Travel Scrubber** — force-directed canvas with search, space filtering, dashed historical edges for `supersedes` transitions, node inspector, and an interactive `AS-OF` timeline slider with playback (`▶`).
+2. **`outbound.log` & Privacy Veil Auditor ([ADR-001](DECISIONS.md))** — real-time breakdown of local vs. cloud calls, exact byte counts sent off-machine, **Privacy Veil** redaction badges/counters (`[VEIL:KIND_xxxxxx]`), and expandable payloads.
+3. **IPC Surfaces & Session Log** — connected Unix-socket surfaces (`surface.register`) and recent hippocampus session summaries.
 
-| Wtyczka | Rodzaj | Ładowanie | Co daje |
-| :--- | :--- | :--- | :--- |
-| `memory` | wbudowana | zawsze | Pamięć: graf faktów, historia rozmów, mały model pamięci. |
-| `filesystem` | wbudowana | na żądanie | Pliki: drzewo katalogów, czytanie, szukanie, zapis i edycja. |
-| `spacelithium` | wbudowana | na żądanie | Eksport pamięci do Obsidiana i do JSON z podglądem HTML. |
+---
 
-Wtyczka ładowana **na żądanie** (`load = "on_demand"` w manifeście) zajmuje w zapytaniu jedną linię opisu. Gdy model jej potrzebuje, sam wywołuje `plugins_use` i od następnego kroku ma jej narzędzia do końca rozmowy. Dzięki temu nieużywane wtyczki nie kosztują tokenów w każdej turze. `load = "always"` daje narzędzia od razu.
+## Reproducible Benchmark (`COMES` vs `Hermes`)
 
-Wtyczki wbudowane mają kod w programie, a manifest je włącza, wyłącza i konfiguruje. Ich manifesty trafiają do katalogu danych przy pierwszym uruchomieniu.
+[scripts/bench/](scripts/bench/README.md) contains a zero-dependency transparent OpenAI proxy (`bench.py`) that intercepts every `/chat/completions` call from both agents against the exact same local model and task suite, recording byte sizes, tool schema overhead, peak context window, TTFB, and wall-clock latency in isolated scratch homes:
 
-**Wtyczka zewnętrzna** to dowolny program: skrypt albo binarka. Wystarczy katalog `plugins/<nazwa>/` z manifestem, w którym jest `kind = "external"`, `command` oraz lista `[[tools]]`. Gdy model wywoła narzędzie, COMES uruchamia program w katalogu wtyczki, podaje na standardowe wejście `{"tool": "<nazwa>", "arguments": {...}}` i czyta wynik ze standardowego wyjścia. Format manifestu z przykładem jest w [plugins/README.md](plugins/README.md).
+```bash
+./scripts/bench/run.sh --selftest
+./scripts/bench/run.sh --upstream http://127.0.0.1:1234/v1 --model qwen/qwen3.8-27b
+```
 
-**Wtyczka MCP** (`kind = "mcp"`) to serwer narzędzi w standardzie Model Context Protocol, w którym powstały już tysiące gotowych serwerów (pliki, bazy danych, GitHub, przeglądarka i inne). Manifest podaje tylko polecenie, które uruchamia serwer; narzędzia i ich opisy podaje sam serwer. COMES uruchamia go przy pierwszym użyciu wtyczki, trzyma do końca rozmowy i wystawia modelowi jego narzędzia pod nazwami `<wtyczka>__<narzędzie>`. Domyślnie wtyczka MCP jest ładowana na żądanie, a przed każdym narzędziem, którego serwer nie oznaczył jako tylko do odczytu, COMES pyta Cię o zgodę. Token, którego serwer potrzebuje, wpisujesz komendą `/secret <NAZWA>`, a manifest wymienia go w `env`. Przykład jest w [plugins/README.md](plugins/README.md).
+---
 
-Wtyczka zewnętrzna i wtyczka MCP to kod uruchamiany z Twoimi uprawnieniami, więc nie włączają się same: po wrzuceniu do katalogu mają stan „wymaga zatwierdzenia”. Włączasz je komendą `/plugins enable <nazwa>`; gdy o włączenie prosi model, COMES pyta Cię o zgodę i pokazuje całe polecenie. Zatwierdzenie dotyczy konkretnej zawartości katalogu, więc po zmianie plików wtyczki trzeba ją zatwierdzić ponownie. Proces wtyczki nie widzi kluczy API; serwer MCP dostaje tylko zmienne wymienione w jego `env`.
+## Workspace Layout
 
-## Pamięć
+```text
+crates/
+├── comes-graph     # GraphStore trait, petgraph + SQLite + FTS5, bitemporal snapshots/diffs, SessionLog
+├── comes-llm       # Streaming SSE adapters (Anthropic, Gemini, OpenAI, Ollama/Local) + Privacy Veil
+├── comes-system1   # Sub-millisecond rule cascade & TypeSafe-compatible HTTP decider
+├── comes-core      # Engine, prefix-invariant Session, /council, /arena, /dream, ToolForge, MCP client
+├── comes-ipc       # Unix domain socket JSON-RPC 2.0 daemon + local HTTP observatory
+└── comes-cli       # Ratatui TUI, GFM Markdown/table renderer, mcp-serve, timeline, dream, doctor & bench
+```
 
-Pamięć jest wspólna dla wszystkich modeli i trwała. Ma dwie części, obie z datami:
+*(Note: `crates/comes-sandbox` contains an earlier experimental UTM VM driver kept in the repository for reference and excluded from the Cargo workspace in favor of native Seatbelt isolation.)*
 
-- **Graf faktów** w postaci „podmiot, relacja, obiekt”: fakty o Tobie i projektach, decyzje, zadania i błędy.
-- **Historia rozmów.** Każda rozmowa ma własny zapis i streszczenie. Nowa rozmowa nigdy nie nadpisuje poprzedniej.
+---
 
-Pamięcią zarządza **mały model** wskazany w `memory.model` (w konfiguracji albo komendą `/memory model <nazwa>`):
+## Current Limitations
 
-- **Przed odpowiedzią** dostaje Twoją wypowiedź i spis treści pamięci (fakty z datami, lista rozmów ze streszczeniami) i wskazuje, co pasuje znaczeniem i czasem. Dzięki temu „co ustaliliśmy wczoraj” albo „jakie mamy bugi” znajduje właściwe rzeczy bez wspólnych słów. Jeśli model pamięci nie odpowie w `memory.scout_timeout_s` sekund albo odpowie źle, pamięć dobiera kontekst wyszukiwaniem po słowach (FTS5).
-- **Po każdej turze** zapisuje nowe fakty, zadania, błędy i decyzje, zamyka zadania, o których powiedziałeś, że są zrobione, i aktualizuje streszczenie rozmowy. Dzieje się to w tle: odpowiedź masz od razu i możesz pisać dalej, a pasek stanu pokazuje, że pamięć pracuje. Wyłączenie: `/memory auto off`.
+- **macOS-only kernel sandbox:** `sandbox-exec` (Seatbelt) is available only on macOS. On Linux, the `shell` plugin refuses to run unsandboxed unless the user explicitly sets `sandbox = false` in `plugins/shell/plugin.toml` (per-command confirmation still applies).
+- **Local stdio MCP only:** The built-in MCP client supports stdio servers, `tools/list` pagination, and `ping`, without remote HTTP/SSE transport, OAuth, MCP resources, or image payloads.
+- **TUI runs in-process:** Interactive `comes` TUI opens `Engine` directly rather than multiplexing chat over `comes serve` (the daemon serves JSON-RPC surfaces, CLI one-shots, and `--web`).
 
-Im szybszy model pamięci, tym mniej czekania; dobrze sprawdza się mały model lokalny albo szybki model chmurowy. Model pamięci chmurowy dostaje spis treści pamięci i ostatnią wymianę zdań.
+## License
 
-Model rozmowy ma też własne narzędzia: `memory_search` (pytanie w zwykłym języku), `memory_timeline` (rozmowy i fakty z ostatnich dni albo cały zapis jednej rozmowy), `memory_expand`, `memory_save`, `memory_update` i `memory_forget`.
-
-Porządek w pamięci:
-
-- **Zadania i błędy mają stan.** Model dostaje listę otwartych na początku rozmowy i ponownie po każdej jej zmianie; zamknięte (`memory_update` ze `status=done` albo automat po turze) znikają z tej listy, ale zostają w pamięci.
-- **Podobne węzły.** Gdy model chce zapisać coś, co brzmi jak istniejący węzeł, dostaje listę podobnych i sam decyduje, czy chodzi o to samo.
-- **Wycofanie faktu.** `memory_forget` usuwa pojedynczy fakt albo cały węzeł; jedno i drugie wymaga Twojego potwierdzenia.
-- **`/memory tidy`.** Model pamięci wskazuje węzły opisujące to samo, a Ty zatwierdzasz każde połączenie.
-
-Gdy rozmowa jest dłuższa niż okno (`session.history_messages`), miejsce starszych wypowiedzi zajmuje streszczenie rozmowy. Okno przesuwa się skokami o połowę swojej długości, a nie co turę, i streszczenie zmienia się tylko przy skoku: między skokami początek zapytania zostaje taki sam.
-
-## Pliki
-
-Wtyczka `filesystem` daje modelowi narzędzia `fs_tree`, `fs_read`, `fs_search`, `fs_write` i `fs_edit`. Ścieżki względne liczą się od katalogu, w którym uruchomiono COMES.
-
-- Czytanie w katalogu roboczym nie wymaga pytania.
-- Czytanie poza nim wymaga Twojej zgody, która obowiązuje dla danego katalogu do końca rozmowy.
-- Pliki wyglądające na sekrety (`.env`, klucze SSH, `*.pem`) wymagają zgody za każdym razem, a przy szukaniu są pomijane.
-- Plik z kluczami API COMES nie jest czytany ani zapisywany nigdy.
-- Każdy zapis i każda edycja wymagają zgody; pytanie pokazuje ścieżkę i skrót zmiany.
-- `fs_search` szuka dosłownego tekstu, nie wyrażeń regularnych.
-
-## Eksport pamięci
-
-Wtyczka `spacelithium` zapisuje pamięć do obejrzenia poza COMES (oba eksporty wymagają zgody na zapis):
-
-- `graph_export_obsidian`: każdy węzeł jako notatka Markdown z właściwościami, tagami i linkami `[[...]]` do sąsiadów. Katalog otwiera się w Obsidianie jako sejf.
-- `graph_export_spacelithium`: cały graf w JSON (węzły, krawędzie, wagi, daty, klastry) oraz plik HTML z interaktywnym podglądem 2D i 3D, który działa w przeglądarce bez internetu.
-
-Wystarczy poprosić w rozmowie, np. „wyeksportuj pamięć do ~/Documents/comes-graf”.
-
-## Dane i konfiguracja
-
-Katalog danych to `$COMES_HOME`, a domyślnie `~/.comes` (uprawnienia `0700`). Jeśli istnieje wcześniejszy katalog `~/Library/Application Support/comes`, a `~/.comes` jeszcze nie, używany jest ten wcześniejszy.
-
-| Plik | Zawartość |
-| :--- | :--- |
-| `config.toml` | Modele, model domyślny, nazwa użytkownika, ustawienia pamięci i rozmowy. Tworzony przy pierwszym uruchomieniu. |
-| `.env` | Klucze API i sekrety wtyczek wpisane w oknie. |
-| `identity.md` | Opcjonalnie: Twój opis tego, jaki COMES ma być. Doklejany do wiadomości systemowej. |
-| `graph.db` | Pamięć: graf faktów i historia rozmów (SQLite). |
-| `plugins/` | Wtyczki, każda w swoim katalogu z `plugin.toml`. |
-| `outbound.log` | Każde zapytanie wysłane do modelu: który model, czy chmura, co wysłano. |
-
-## Struktura
-
-| Crate | Rola |
-| :--- | :--- |
-| `comes-core` | Rdzeń: konfiguracja, klucze, sesja rozmowy z pętlą narzędzi, rejestr wtyczek, wtyczki wbudowane, klient MCP, handoff. |
-| `comes-graph` | Graf `petgraph` z zapisem do SQLite, znaczniki czasu, indeks FTS5, dziennik rozmów. |
-| `comes-llm` | Adaptery modeli: Ollama, Anthropic, Gemini. Narzędzia i strumieniowanie w formacie każdego dostawcy. |
-| `comes-cli` | Polecenie `comes`: okno rozmowy (`ratatui`) i tryb liniowy. |
-| `comes-ipc`, `comes-sandbox`, `comes-system1` | Zamrożone. Gniazdo dla innych nakładek, piaskownica UTM i szybki router zdań. Zostają w repozytorium, ale nie są rozwijane, dopóki rdzeń nie jest gotowy. |
-
-Katalog `plugins/` w repozytorium zawiera manifesty wtyczek wbudowanych i opis formatu.
-
-`comes doctor [model]` sprawdza na prawdziwym modelu to, na czym opiera się rozmowa: odpowiedź, wywołanie narzędzia i powrót jego wyniku, strumień oraz tryb bez rozumowania, którym pyta się model pamięci. Wysyła tylko zapytania próbne. Warto go uruchomić po dodaniu modelu.
-
-Poza rozmową istnieją polecenia dla skryptów (`comes fact`, `comes ask`, `comes graph`, `comes handoff`, `comes models` i inne); listę pokazuje `comes --help`.
-
-Decyzje architektoniczne są w [DECISIONS.md](DECISIONS.md), historia projektu w [CONVERSATION_CHRONICLE_AND_HANDOFF.md](CONVERSATION_CHRONICLE_AND_HANDOFF.md), wizja i notatki w [docs/](docs/).
-
-## Czego jeszcze nie ma
-
-- Strumieniowania odpowiedzi Claude.
-- Piaskownicy dla wtyczek zewnętrznych i serwerów MCP: działają z uprawnieniami użytkownika, a jedynym zabezpieczeniem jest zatwierdzenie i pytanie przed narzędziami, które coś zmieniają.
-- Pełnego MCP: COMES łączy się z serwerami uruchamianymi lokalnie (stdio) i używa ich narzędzi. Nie obsługuje serwerów przez HTTP, logowania OAuth, zasobów, promptów ani obrazów w wynikach (model dostaje tekst).
-- Wyrażeń regularnych w `fs_search` i cofania zmian w plikach.
-- Narzędzia do uruchamiania poleceń; nie powstanie, dopóki nie ma piaskownicy.
-- Automatycznych porządków w pamięci: `/memory tidy` trzeba uruchomić samemu.
-- Rozmowy przez demona (`comes serve`); rozmowa działa tylko w jednym procesie.
-- Dostawców innych niż Ollama, Anthropic i Gemini.
-- Tabel i linków w formatowaniu odpowiedzi; są pokazywane tak, jak przyszły.
-- Instalatora: binarkę trzeba zbudować samemu.
+MIT — see [LICENSE](LICENSE).

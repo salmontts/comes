@@ -13,7 +13,7 @@ mod sqlite;
 mod store;
 
 pub use activation::{activate, activate_from, Activated, ActivationParams, Subgraph};
-pub use model::{Edge, Node, NodeId, Space};
+pub use model::{Edge, GraphDiff, GraphSnapshot, Node, NodeId, Space};
 pub use render::render;
 pub use sessions::{SessionInfo, SessionLog, SessionRecord};
 pub use sqlite::{unix_now, SqliteGraph};

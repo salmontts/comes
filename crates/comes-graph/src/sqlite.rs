@@ -27,12 +27,14 @@ CREATE TABLE IF NOT EXISTS node_props (
     PRIMARY KEY (node_id, key)
 );
 CREATE TABLE IF NOT EXISTS edges (
-    src      INTEGER NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
-    dst      INTEGER NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
-    relation TEXT NOT NULL,
-    weight   REAL NOT NULL,
-    created_at INTEGER NOT NULL DEFAULT 0,
-    updated_at INTEGER NOT NULL DEFAULT 0,
+    src           INTEGER NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
+    dst           INTEGER NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
+    relation      TEXT NOT NULL,
+    weight        REAL NOT NULL,
+    created_at    INTEGER NOT NULL DEFAULT 0,
+    updated_at    INTEGER NOT NULL DEFAULT 0,
+    superseded_at INTEGER NOT NULL DEFAULT 0,
+    superseded_by INTEGER REFERENCES nodes(id) ON DELETE SET NULL,
     PRIMARY KEY (src, relation, dst)
 );
 CREATE INDEX IF NOT EXISTS edges_dst ON edges(dst);
@@ -53,6 +55,8 @@ struct Link {
     weight: f32,
     created_at: i64,
     updated_at: i64,
+    superseded_at: i64,
+    superseded_by: Option<NodeId>,
 }
 
 /// Bieżący czas w sekundach od epoki Unix.
@@ -101,6 +105,16 @@ impl SqliteGraph {
                 ))?;
             }
         }
+        // Historia faktów (supersedes). Każda kolumna sprawdzana osobno: przerwana migracja dokończy się przy następnym otwarciu.
+        for (column, ddl) in [
+            ("superseded_at", "superseded_at INTEGER NOT NULL DEFAULT 0"),
+            ("superseded_by", "superseded_by INTEGER REFERENCES nodes(id) ON DELETE SET NULL"),
+        ] {
+            let present = conn.prepare(&format!("SELECT 1 FROM pragma_table_info('edges') WHERE name = '{column}'"))?.exists([])?;
+            if !present {
+                conn.execute_batch(&format!("ALTER TABLE edges ADD COLUMN {ddl};"))?;
+            }
+        }
         let mut this = Self {
             conn,
             graph: StableDiGraph::new(),
@@ -135,7 +149,9 @@ impl SqliteGraph {
                 self.index.insert(id, ix);
             }
         }
-        let mut stmt = self.conn.prepare("SELECT src, dst, relation, weight, created_at, updated_at FROM edges")?;
+        let mut stmt = self.conn.prepare(
+            "SELECT src, dst, relation, weight, created_at, updated_at, superseded_at, superseded_by FROM edges",
+        )?;
         let rows = stmt.query_map([], |r| {
             Ok((
                 r.get::<_, NodeId>(0)?,
@@ -144,12 +160,18 @@ impl SqliteGraph {
                 r.get::<_, f64>(3)?,
                 r.get::<_, i64>(4)?,
                 r.get::<_, i64>(5)?,
+                r.get::<_, i64>(6)?,
+                r.get::<_, Option<NodeId>>(7)?,
             ))
         })?;
         for row in rows {
-            let (src, dst, relation, weight, created_at, updated_at) = row?;
+            let (src, dst, relation, weight, created_at, updated_at, superseded_at, superseded_by) = row?;
             if let (Some(&a), Some(&b)) = (self.index.get(&src), self.index.get(&dst)) {
-                self.graph.add_edge(a, b, Link { relation, weight: weight as f32, created_at, updated_at });
+                self.graph.add_edge(
+                    a,
+                    b,
+                    Link { relation, weight: weight as f32, created_at, updated_at, superseded_at, superseded_by },
+                );
             }
         }
         Ok(())
@@ -212,6 +234,8 @@ impl SqliteGraph {
             weight: link.weight,
             created_at: link.created_at,
             updated_at: link.updated_at,
+            superseded_at: link.superseded_at,
+            superseded_by: link.superseded_by,
         }
     }
 
@@ -303,8 +327,13 @@ impl GraphStore for SqliteGraph {
         let weight = weight.clamp(0.0, 1.0);
         let now = self.now();
         self.conn.execute(
-            "INSERT INTO edges (src, dst, relation, weight, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?5)
-             ON CONFLICT (src, relation, dst) DO UPDATE SET weight = excluded.weight, updated_at = excluded.updated_at",
+            "INSERT INTO edges (src, dst, relation, weight, created_at, updated_at, superseded_at, superseded_by)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?5, 0, NULL)
+             ON CONFLICT (src, relation, dst) DO UPDATE SET
+                 weight = excluded.weight,
+                 updated_at = excluded.updated_at,
+                 superseded_at = 0,
+                 superseded_by = NULL",
             params![from, to, relation, weight as f64, now],
         )?;
         let existing = self
@@ -316,9 +345,22 @@ impl GraphStore for SqliteGraph {
             Some(e) => {
                 self.graph[e].weight = weight;
                 self.graph[e].updated_at = now;
+                self.graph[e].superseded_at = 0;
+                self.graph[e].superseded_by = None;
             }
             None => {
-                self.graph.add_edge(a, b, Link { relation: relation.to_string(), weight, created_at: now, updated_at: now });
+                self.graph.add_edge(
+                    a,
+                    b,
+                    Link {
+                        relation: relation.to_string(),
+                        weight,
+                        created_at: now,
+                        updated_at: now,
+                        superseded_at: 0,
+                        superseded_by: None,
+                    },
+                );
             }
         }
         // Nowy albo potwierdzony fakt odświeża oba końce: to po nich pamięć poznaje, co było niedawno.
@@ -326,6 +368,49 @@ impl GraphStore for SqliteGraph {
         if to != from {
             self.touch(to, now)?;
         }
+        Ok(())
+    }
+
+    fn supersede_edge(&mut self, from: NodeId, relation: &str, old_to: NodeId, new_to: NodeId, weight: f32) -> Result<bool> {
+        let (a, old_ix, _) = (self.ix(from)?, self.ix(old_to)?, self.ix(new_to)?);
+        let relation_clean = non_empty("relacja", relation)?.to_string();
+        self.upsert_edge(from, &relation_clean, new_to, weight)?;
+        if old_to == new_to {
+            return Ok(false);
+        }
+        let Some(old_edge) = self
+            .graph
+            .edges_connecting(a, old_ix)
+            .find(|e| e.weight().relation == relation_clean)
+            .map(|e| e.id())
+        else {
+            return Ok(false);
+        };
+        let was_active = self.graph[old_edge].superseded_at == 0;
+        let now = self.now();
+        self.conn.execute(
+            "UPDATE edges SET superseded_at = ?1, superseded_by = ?2, updated_at = ?1
+             WHERE src = ?3 AND relation = ?4 AND dst = ?5",
+            params![now, new_to, from, relation_clean, old_to],
+        )?;
+        self.graph[old_edge].superseded_at = now;
+        self.graph[old_edge].superseded_by = Some(new_to);
+        self.graph[old_edge].updated_at = now;
+        self.touch(old_to, now)?;
+        Ok(was_active)
+    }
+
+    fn mark_superseded(&mut self, from: NodeId, relation: &str, to: NodeId, at: i64, by: Option<NodeId>) -> Result<()> {
+        let (a, b) = (self.ix(from)?, self.ix(to)?);
+        let Some(edge) = self.graph.edges_connecting(a, b).find(|e| e.weight().relation == relation).map(|e| e.id()) else {
+            return Ok(());
+        };
+        self.conn.execute(
+            "UPDATE edges SET superseded_at = ?1, superseded_by = ?2 WHERE src = ?3 AND relation = ?4 AND dst = ?5",
+            params![at, by, from, relation, to],
+        )?;
+        self.graph[edge].superseded_at = at;
+        self.graph[edge].superseded_by = by;
         Ok(())
     }
 
@@ -375,6 +460,11 @@ impl GraphStore for SqliteGraph {
         };
         self.conn.execute("DELETE FROM nodes WHERE id = ?1", params![id])?;
         self.graph.remove_node(ix);
+        for link in self.graph.edge_weights_mut() {
+            if link.superseded_by == Some(id) {
+                link.superseded_by = None;
+            }
+        }
         Ok(true)
     }
 
@@ -436,6 +526,11 @@ impl GraphStore for SqliteGraph {
         for (id, ix) in doomed {
             self.graph.remove_node(ix);
             self.index.remove(&id);
+            for link in self.graph.edge_weights_mut() {
+                if link.superseded_by == Some(id) {
+                    link.superseded_by = None;
+                }
+            }
         }
         Ok(())
     }
@@ -664,5 +759,106 @@ mod tests {
         assert_eq!((rust.created_at, rust.updated_at), (1_000, 2_000));
         assert_eq!(g.edges().unwrap().len(), 1);
         assert_eq!(g.find_node(Space::Project, "zig").unwrap().unwrap().name, "ZIG");
+    }
+
+    #[test]
+    fn supersede_edge_preserves_history_and_survives_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("graph.db");
+        {
+            let mut g = SqliteGraph::open(&path).unwrap();
+            g.set_now(Some(1_000));
+            let comes = g.upsert_node(Space::Project, "Project", "COMES").unwrap();
+            let pg = g.upsert_node(Space::Project, "Tech", "Postgres").unwrap();
+            let sqlite = g.upsert_node(Space::Project, "Tech", "SQLite").unwrap();
+            g.upsert_edge(comes, "uses_database", pg, 1.0).unwrap();
+
+            g.set_now(Some(2_500));
+            assert!(g.supersede_edge(comes, "uses_database", pg, sqlite, 1.0).unwrap());
+            assert!(!g.supersede_edge(comes, "uses_database", pg, sqlite, 1.0).unwrap(), "powtórzenie nie zastępuje już nieaktywnej krawędzi");
+
+            let edges = g.edges().unwrap();
+            assert_eq!(edges.len(), 2);
+            let old = edges.iter().find(|e| e.to == pg).unwrap();
+            let current = edges.iter().find(|e| e.to == sqlite).unwrap();
+            assert!(!old.is_active());
+            assert_eq!((old.created_at, old.superseded_at, old.superseded_by), (1_000, 2_500, Some(sqlite)));
+            assert!(current.is_active());
+            assert_eq!((current.created_at, current.superseded_at, current.superseded_by), (2_500, 0, None));
+        }
+
+        let mut g = SqliteGraph::open(&path).unwrap();
+        let comes = g.find_node(Space::Project, "COMES").unwrap().unwrap().id;
+        let pg = g.find_node(Space::Project, "Postgres").unwrap().unwrap().id;
+        let sqlite = g.find_node(Space::Project, "SQLite").unwrap().unwrap().id;
+        let old = g.edges().unwrap().into_iter().find(|e| e.to == pg).unwrap();
+        assert_eq!((old.superseded_at, old.superseded_by), (2_500, Some(sqlite)));
+
+        // Ponowne potwierdzenie starego faktu przywraca mu aktywność.
+        g.set_now(Some(4_000));
+        g.upsert_edge(comes, "uses_database", pg, 0.9).unwrap();
+        let revived = g.edges().unwrap().into_iter().find(|e| e.to == pg).unwrap();
+        assert!(revived.is_active() && revived.superseded_by.is_none());
+    }
+
+    #[test]
+    fn interrupted_supersedes_migration_completes_on_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("graph.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE edges (src INTEGER NOT NULL, dst INTEGER NOT NULL, relation TEXT NOT NULL, weight REAL NOT NULL,
+                     created_at INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL DEFAULT 0,
+                     superseded_at INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (src, relation, dst));",
+            )
+            .unwrap();
+        }
+        let mut g = SqliteGraph::open(&path).unwrap();
+        let a = g.upsert_node(Space::Project, "Project", "A").unwrap();
+        let b = g.upsert_node(Space::Project, "Tech", "B").unwrap();
+        let c = g.upsert_node(Space::Project, "Tech", "C").unwrap();
+        g.upsert_edge(a, "uses", b, 1.0).unwrap();
+        assert!(g.supersede_edge(a, "uses", b, c, 1.0).unwrap());
+    }
+
+    #[test]
+    fn snapshot_at_and_diff_between_reconstruct_historical_knowledge() {
+        let mut g = SqliteGraph::in_memory().unwrap();
+        g.set_now(Some(1_000));
+        let comes = g.upsert_node(Space::Project, "Project", "COMES").unwrap();
+        let pg = g.upsert_node(Space::Project, "Tech", "Postgres").unwrap();
+        g.upsert_edge(comes, "uses_database", pg, 1.0).unwrap();
+
+        g.set_now(Some(2_000));
+        let sqlite = g.upsert_node(Space::Project, "Tech", "SQLite").unwrap();
+        assert!(g.supersede_edge(comes, "uses_database", pg, sqlite, 1.0).unwrap());
+
+        g.set_now(Some(3_000));
+        let seatbelt = g.upsert_node(Space::Project, "Tech", "Seatbelt").unwrap();
+        g.upsert_edge(comes, "uses_sandbox", seatbelt, 1.0).unwrap();
+
+        // Chwila 500: graf pusty.
+        let s500 = g.snapshot_at(500).unwrap();
+        assert!(s500.nodes.is_empty() && s500.edges.is_empty());
+
+        // Chwila 1500: obowiązuje Postgres, SQLite i Seatbelt jeszcze nie istnieją.
+        let s1500 = g.snapshot_at(1_500).unwrap();
+        assert_eq!(s1500.nodes.len(), 2);
+        assert_eq!(s1500.edges.len(), 1);
+        assert_eq!(s1500.edges[0].to, pg);
+
+        // Chwila 2500: Postgres zastąpiony przez SQLite, Seatbelt jeszcze w przyszłości.
+        let s2500 = g.snapshot_at(2_500).unwrap();
+        assert_eq!(s2500.nodes.len(), 3);
+        assert_eq!(s2500.edges.len(), 1);
+        assert_eq!(s2500.edges[0].to, sqlite);
+
+        // Diff między 1500 a 3000: doszły węzły SQLite i Seatbelt, zastąpiono Postgres, doszły 2 aktywne krawędzie.
+        let diff = g.diff_between(1_500, 3_000).unwrap();
+        assert_eq!(diff.added_nodes.len(), 2);
+        assert_eq!(diff.added_edges.len(), 2);
+        assert_eq!(diff.superseded_edges.len(), 1);
+        assert_eq!(diff.superseded_edges[0].to, pg);
     }
 }

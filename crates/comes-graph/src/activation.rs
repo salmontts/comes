@@ -108,6 +108,9 @@ pub fn activate_from(
             continue;
         }
         for edge in store.incident_edges(id)? {
+            if !edge.is_active() {
+                continue;
+            }
             let neighbor = if edge.from == id { edge.to } else { edge.from };
             let next = activation * edge.weight.clamp(0.0, 1.0) * params.decay;
             if next < params.threshold {
@@ -135,8 +138,8 @@ pub fn activate_from(
     let mut edges: Vec<Edge> = Vec::new();
     for n in &nodes {
         for edge in store.incident_edges(n.node.id)? {
-            // Każdą krawędź bierzemy raz, od strony jej początku.
-            if edge.from == n.node.id && selected.contains_key(&edge.to) {
+            // Każdą aktywną krawędź bierzemy raz, od strony jej początku.
+            if edge.is_active() && edge.from == n.node.id && selected.contains_key(&edge.to) {
                 edges.push(edge);
             }
         }
@@ -233,5 +236,21 @@ mod tests {
         // Ziarno wskazujące na nieistniejący węzeł jest ignorowane.
         let sub = activate(&g, "xyz", &[(9999, 1.0)], ActivationParams::default()).unwrap();
         assert!(sub.nodes.is_empty());
+    }
+
+    #[test]
+    fn superseded_edges_do_not_contaminate_active_subgraph() {
+        let mut g = SqliteGraph::in_memory().unwrap();
+        let comes = g.upsert_node(Space::Project, "Project", "COMES").unwrap();
+        let utm = g.upsert_node(Space::Project, "Decision", "UTM VM").unwrap();
+        let seatbelt = g.upsert_node(Space::Project, "Decision", "Seatbelt sandbox-exec").unwrap();
+        g.upsert_edge(comes, "decided", utm, 1.0).unwrap();
+        g.supersede_edge(comes, "decided", utm, seatbelt, 1.0).unwrap();
+
+        let sub = activate(&g, "COMES", &[], ActivationParams::default()).unwrap();
+        assert_eq!(activation_of(&sub, seatbelt), Some(0.5));
+        assert_eq!(activation_of(&sub, utm), None, "zastąpiona decyzja nie wchodzi do bieżącego kontekstu");
+        assert_eq!(sub.edges.len(), 1);
+        assert_eq!(sub.edges[0].to, seatbelt);
     }
 }

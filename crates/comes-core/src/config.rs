@@ -47,6 +47,19 @@ fallbacks = true
 # model = "<nazwa modelu Gemini>"
 # api_key_env = "GEMINI_API_KEY"
 
+# Dowolne chmurowe API zgodne z OpenAI: OpenAI, OpenRouter, DeepSeek, Groq.
+# [models.router]
+# provider = "openai"
+# model = "deepseek/deepseek-chat"
+# base_url = "https://openrouter.ai/api/v1"   # bez base_url: api.openai.com
+# api_key_env = "OPENROUTER_API_KEY"          # bez tego: OPENAI_API_KEY
+
+# Inny lokalny serwer zgodny z OpenAI (LM Studio, llama.cpp). Dane nie opuszczają maszyny.
+# [models.studio]
+# provider = "local"
+# model = "<nazwa modelu w LM Studio>"
+# base_url = "http://localhost:1234/v1"
+
 # Cele polecenia `comes handoff`. kind: "clipboard", "file" (wymaga path) albo "stdout".
 # profile: "code" dla narzędzi piszących kod, "ui" dla budujących interfejs, "plain" bez opakowania.
 [handoff.claude]
@@ -111,6 +124,12 @@ confidence = 0.7
 boot_timeout_s = 120
 exec_timeout_s = 300
 
+[privacy]
+# Privacy Veil: przed wysyłką do modelu chmurowego sekrety, maile, adresy IP, nazwa użytkownika
+# w ścieżkach i numery kart są podmieniane na znaczniki [VEIL:...], a w odpowiedzi przywracane.
+# Liczba zamaskowanych wartości trafia do outbound.log (pole "veil"). Modele lokalne widzą oryginał.
+veil = true
+
 [toolforge]
 # "confirm_diff" albo "full_auto_in_sandbox". ToolForge powstanie w Etapie 3.
 autonomy = "confirm_diff"
@@ -141,6 +160,22 @@ pub struct Config {
     pub sandbox: toml::Table,
     #[serde(default)]
     pub toolforge: ToolForgeConfig,
+    #[serde(default)]
+    pub privacy: PrivacyConfig,
+}
+
+/// Sekcja `[privacy]`: ochrona danych wysyłanych do modeli chmurowych.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct PrivacyConfig {
+    /// Privacy Veil (`comes_llm::veil`): odwracalna pseudonimizacja zapytań do chmury.
+    pub veil: bool,
+}
+
+impl Default for PrivacyConfig {
+    fn default() -> Self {
+        Self { veil: true }
+    }
 }
 
 /// Sekcja `[session]`: ustawienia otwartej rozmowy.

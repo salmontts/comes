@@ -1,0 +1,18 @@
+# Wtyczka COMES: powłoka.
+# Każde polecenie wymaga Twojej zgody. Na macOS polecenie biegnie w piaskownicy Seatbelt (sandbox-exec):
+# zapis tylko w katalogu roboczym i w katalogach tymczasowych, bez dostępu do kluczy (~/.ssh, ~/.aws,
+# pęk kluczy, pliki .env) i do katalogu danych COMES. Zmienne z kluczami nie trafiają do polecenia.
+name = "shell"
+kind = "builtin"
+enabled = true
+# "always": narzędzia w każdym zapytaniu. "on_demand": model włącza wtyczkę w rozmowie, gdy jej potrzebuje.
+load = "on_demand"
+description = "Powłoka: uruchamianie poleceń (testy, kompilacja, git) w piaskownicy, za zgodą na każde polecenie."
+
+[config]
+# Piaskownica sandbox-exec (tylko macOS). false: polecenia bez izolacji, nadal za zgodą.
+sandbox = true
+# Dostęp do sieci z poleceń (np. cargo/npm pobierające zależności).
+network = false
+# Domyślny limit czasu polecenia w sekundach (model może podać inny, najwyżej 1800).
+timeout_s = 120

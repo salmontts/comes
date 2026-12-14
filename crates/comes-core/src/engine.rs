@@ -87,6 +87,9 @@ pub struct Answer {
     pub cloud: bool,
 }
 
+/// Uchwyt równoległego wywołania modelu (`spawn_complete`): odpowiedź i czas trwania.
+pub type SpawnedCompletion = tokio::task::JoinHandle<(comes_llm::Result<ChatResponse>, std::time::Duration)>;
+
 /// Wynik polecenia handoff: co zostało (albo zostałoby) przekazane.
 #[derive(Clone, Debug)]
 pub struct Handoff {
@@ -291,8 +294,10 @@ impl Engine {
     ) -> Result<tokio::task::JoinHandle<std::result::Result<String, String>>> {
         let alias = self.config.memory_model().to_string();
         let (alias, model, provider) = self.provider(Some(&alias))?;
+        let (logged, veil) = self.veil_for_log(self.veils(model), &[&user, &system]);
         self.log_outbound(serde_json::json!({
-            "alias": alias, "model": model.model, "cloud": model.provider.is_cloud(), "purpose": "memory", "query": user,
+            "alias": alias, "model": model.model, "cloud": model.provider.is_cloud(), "purpose": "memory", "query": logged[0],
+            "veil": veil,
         }))?;
         let alias = alias.to_string();
         let request = ChatRequest { system: Some(system), user, max_tokens, quick: true, ..Default::default() };
@@ -308,8 +313,10 @@ impl Engine {
     pub async fn ask_memory_model(&self, system: String, user: String, max_tokens: u32, timeout: std::time::Duration) -> Result<String> {
         let alias = self.config.memory_model().to_string();
         let (alias, model, provider) = self.provider(Some(&alias))?;
+        let (logged, veil) = self.veil_for_log(self.veils(model), &[&user, &system]);
         self.log_outbound(serde_json::json!({
-            "alias": alias, "model": model.model, "cloud": model.provider.is_cloud(), "purpose": "memory", "query": user,
+            "alias": alias, "model": model.model, "cloud": model.provider.is_cloud(), "purpose": "memory", "query": logged[0],
+            "veil": veil,
         }))?;
         // `quick`: bez rozumowania, bo to krótkie zadanie i liczy się czas.
         let request = ChatRequest { system: Some(system), user, max_tokens, quick: true, ..Default::default() };
@@ -330,7 +337,47 @@ impl Engine {
             Some(factory) => factory(alias, model)?,
             None => comes_llm::build_with(model, &|name| self.key(name))?,
         };
+        // Privacy Veil: wszystko, co idzie do chmury, przechodzi przez pseudonimizację.
+        let provider: Box<dyn LlmProvider> = if self.veils(model) {
+            Box::new(comes_llm::Veiled::new(provider, self.known_secrets()))
+        } else {
+            provider
+        };
         Ok((alias, model, provider))
+    }
+
+    /// Czy zapytania do tego modelu przechodzą przez Privacy Veil.
+    fn veils(&self, model: &ModelConfig) -> bool {
+        self.config.privacy.veil && model.provider.is_cloud()
+    }
+
+    /// Wartości maskowane zawsze: klucze z `.env` i klucze API skonfigurowanych modeli.
+    fn known_secrets(&self) -> Vec<String> {
+        let mut known: Vec<String> = self.secrets.values().cloned().collect();
+        known.extend(self.config.models.values().filter_map(comes_llm::key_env).filter_map(|name| comes_llm::env_key(&name)));
+        known
+    }
+
+    /// Teksty do wpisu w `outbound.log` i licznik Privacy Veil.
+    /// Gdy `veil` jest włączone, w logu ląduje wersja zamaskowana (ta sama, która poszła do chmury),
+    /// bo `outbound.log` jest wystawiany przez `comes serve --web`. Licznik to `null`, gdy nic nie zamaskowano.
+    fn veil_for_log(&self, veil: bool, texts: &[&str]) -> (Vec<String>, serde_json::Value) {
+        if !veil {
+            return (texts.iter().map(|t| t.to_string()).collect(), serde_json::Value::Null);
+        }
+        let mut v = comes_llm::Veil::new(self.known_secrets());
+        let masked = texts.iter().map(|t| v.mask(t)).collect();
+        let audit = if v.total() == 0 {
+            serde_json::Value::Null
+        } else {
+            let mut map = serde_json::Map::new();
+            map.insert("total".into(), v.total().into());
+            for (kind, n) in v.counts() {
+                map.insert(kind.into(), n.into());
+            }
+            serde_json::Value::Object(map)
+        };
+        (masked, audit)
     }
 
     /// Klucz API: najpierw zmienna środowiskowa, potem plik `.env` z katalogu danych.
@@ -573,7 +620,8 @@ impl Engine {
 
         if let Some(model) = self.system1.as_ref().filter(|m| !m.is_local()) {
             if outcome.layers.iter().any(|l| l.name == model.name()) {
-                self.log_outbound(serde_json::json!({ "system1": model.base_url(), "cloud": true, "query": text }))?;
+                let (logged, veil) = self.veil_for_log(self.config.privacy.veil, &[&text]);
+                self.log_outbound(serde_json::json!({ "system1": model.base_url(), "cloud": true, "query": logged[0], "veil": veil }))?;
             }
         }
         let depth = if outcome.choice(Q_DEPTH) == Some("deep") { Depth::Deep } else { Depth::Fast };
@@ -644,6 +692,27 @@ impl Engine {
         self.log_model_call(alias, model, &sent.join("\n"), request.system.as_deref().unwrap_or_default())?;
         let response = provider.complete_stream(request, text).await?;
         Ok((response, model.provider.is_cloud()))
+    }
+
+    /// Odpala zapytanie do modelu w tle (`tokio::spawn`), zapisując je od razu w `outbound.log`.
+    /// Służy do równoległego odpytania kilku modeli naraz (np. w `/council`).
+    pub fn spawn_complete(
+        &self,
+        alias: &str,
+        request: ChatRequest,
+    ) -> Result<(bool, SpawnedCompletion)> {
+        let (alias, model, provider) = self.provider(Some(alias))?;
+        let mut sent: Vec<&str> = request.history.iter().map(|m| m.content.as_str()).collect();
+        sent.push(&request.user);
+        sent.extend(request.followup.iter().flat_map(|m| m.tool_results.iter().map(|r| r.content.as_str())));
+        self.log_model_call(alias, model, &sent.join("\n"), request.system.as_deref().unwrap_or_default())?;
+        let cloud = model.provider.is_cloud();
+        let handle = tokio::spawn(async move {
+            let started = std::time::Instant::now();
+            let res = provider.complete(&request).await;
+            (res, started.elapsed())
+        });
+        Ok((cloud, handle))
     }
 
     async fn ask_inner(&self, alias: Option<&str>, query: &str, use_memory: bool) -> Result<Answer> {
@@ -732,22 +801,27 @@ impl Engine {
     /// Destyluje kontekst i przekazuje go do celu.
     pub async fn handoff(&self, target: &dyn HandoffTarget, task: &str) -> Result<Handoff> {
         let handoff = self.prepare_handoff(target, task)?;
+        // Payload idzie do celu bez zmian (odbiorca potrzebuje prawdziwych wartości); maskujemy tylko wpis w logu.
+        let (logged, veil) = self.veil_for_log(self.config.privacy.veil, &[task.trim(), &handoff.context.text]);
         self.log_outbound(serde_json::json!({
             "handoff": target.name(),
-            "query": task.trim(),
-            "context": handoff.context.text,
+            "query": logged[0],
+            "context": logged[1],
+            "veil": veil,
         }))?;
         target.dispatch(handoff.payload.clone()).await?;
         Ok(handoff)
     }
 
     fn log_model_call(&self, alias: &str, model: &ModelConfig, query: &str, context: &str) -> Result<()> {
+        let (logged, veil) = self.veil_for_log(self.veils(model), &[query, context]);
         self.log_outbound(serde_json::json!({
             "alias": alias,
             "model": model.model,
             "cloud": model.provider.is_cloud(),
-            "query": query,
-            "context": context,
+            "query": logged[0],
+            "context": logged[1],
+            "veil": veil,
         }))
     }
 
@@ -924,6 +998,51 @@ mod tests {
         assert_eq!(inbox.received.lock().unwrap().len(), 1);
         assert_eq!(std::fs::read_to_string(dir.path().join("outbound.log")).unwrap().lines().count(), 1);
         assert!(engine.prepare_handoff(&inbox, "   ").is_err());
+    }
+
+    /// Privacy Veil: w `outbound.log` (wystawianym przez `serve --web`) nie ląduje jawny sekret,
+    /// także z wyników narzędzi w kolejnych krokach tury i z przekazań.
+    #[tokio::test]
+    async fn outbound_log_holds_masked_text_for_veiled_models() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut engine = Engine::open(dir.path()).unwrap();
+        engine.set_provider_factory(Box::new(|_, _| Ok(Box::new(Fake::new("ok")))));
+        let read_log = || -> Vec<serde_json::Value> {
+            std::fs::read_to_string(dir.path().join("outbound.log"))
+                .unwrap()
+                .lines()
+                .map(|l| serde_json::from_str(l).unwrap())
+                .collect()
+        };
+
+        let mut request = ChatRequest { user: "napisz do jan.kowalski@example.com".into(), ..Default::default() };
+        request.followup.push(comes_llm::ChatMessage::tool_results(vec![comes_llm::ToolResult {
+            id: "1".into(),
+            name: "fs_read".into(),
+            content: "kontakt: anna.nowak@example.org".into(),
+            is_error: false,
+        }]));
+        let (cloud, handle) = engine.spawn_complete("claude", request.clone()).unwrap();
+        assert!(cloud);
+        handle.await.unwrap().0.unwrap();
+        let entry = read_log().pop().unwrap();
+        let query = entry["query"].as_str().unwrap();
+        assert!(!query.contains("jan.kowalski@example.com") && !query.contains("anna.nowak@example.org"), "{query}");
+        assert_eq!(entry["veil"]["total"], 2, "{entry}");
+
+        // Model lokalny widzi oryginał, więc log też go pokazuje.
+        engine.spawn_complete("local", request).unwrap().1.abort();
+        let entry = read_log().pop().unwrap();
+        assert!(entry["query"].as_str().unwrap().contains("jan.kowalski@example.com"));
+        assert!(entry["veil"].is_null());
+
+        // Przekazanie: payload bez zmian, wpis w logu zamaskowany.
+        let inbox = Inbox { received: Mutex::new(Vec::new()) };
+        let handoff = engine.handoff(&inbox, "odpisz jan.kowalski@example.com").await.unwrap();
+        assert!(handoff.payload.contains("jan.kowalski@example.com"));
+        let entry = read_log().pop().unwrap();
+        assert!(!entry["query"].as_str().unwrap().contains("jan.kowalski@example.com"), "{entry}");
+        assert_eq!(entry["veil"]["total"], 1);
     }
 
     fn engine_with(config: Config) -> Engine {

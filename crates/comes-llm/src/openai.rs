@@ -3,11 +3,15 @@ use serde_json::{json, Value};
 
 use crate::{http_client, post_json, post_stream, ChatRequest, ChatResponse, LlmError, LlmProvider, Result, Role, SseLines, TextSink, ToolCall};
 
-const PROVIDER: &str = "Ollama";
+pub(crate) const OLLAMA: &str = "Ollama";
+pub(crate) const OPENAI: &str = "OpenAI";
+pub(crate) const DEFAULT_OPENAI_URL: &str = "https://api.openai.com/v1";
 
-/// Lokalny model przez API zgodne z OpenAI (`/chat/completions`).
-/// Domyślnie demon Ollama (ADR-009).
+/// Model przez API zgodne z OpenAI (`/chat/completions`): lokalny demon Ollama (ADR-009),
+/// LM Studio, llama.cpp, albo chmura (OpenAI, OpenRouter, DeepSeek, Groq).
 pub struct OpenAiCompatible {
+    /// Nazwa dostawcy w komunikatach błędów.
+    pub provider: &'static str,
     pub api_key: Option<String>,
     pub model: String,
     pub base_url: String,
@@ -45,9 +49,11 @@ impl OpenAiCompatible {
         let mut body = json!({
             "model": self.model,
             "messages": messages,
-            "max_tokens": request.max_tokens,
             "stream": false,
         });
+        // Oficjalne API OpenAI odrzuca `max_tokens` przy modelach z rozumowaniem; reszta zna tylko `max_tokens`.
+        let limit = if self.base_url.contains("api.openai.com") { "max_completion_tokens" } else { "max_tokens" };
+        body[limit] = json!(request.max_tokens);
         if !request.tools.is_empty() {
             let tools: Vec<Value> = request
                 .tools
@@ -67,7 +73,7 @@ impl OpenAiCompatible {
 
     fn parse(&self, json: &Value) -> Result<ChatResponse> {
         let message = json.pointer("/choices/0/message").ok_or_else(|| LlmError::Malformed {
-            provider: PROVIDER,
+            provider: self.provider,
             detail: "brak pola choices[0].message".into(),
         })?;
         let mut tool_calls = Vec::new();
@@ -78,7 +84,7 @@ impl OpenAiCompatible {
             let arguments = match &function["arguments"] {
                 Value::String(text) if text.trim().is_empty() => json!({}),
                 Value::String(text) => serde_json::from_str(text).map_err(|e| LlmError::Malformed {
-                    provider: PROVIDER,
+                    provider: self.provider,
                     detail: format!("argumenty narzędzia {name} nie są poprawnym JSON-em: {e}"),
                 })?,
                 Value::Null => json!({}),
@@ -97,7 +103,7 @@ impl OpenAiCompatible {
             }
         }
         if text.is_empty() && tool_calls.is_empty() && message["content"].is_null() {
-            return Err(LlmError::Malformed { provider: PROVIDER, detail: "odpowiedź bez treści i bez wywołań narzędzi".into() });
+            return Err(LlmError::Malformed { provider: self.provider, detail: "odpowiedź bez treści i bez wywołań narzędzi".into() });
         }
         Ok(ChatResponse {
             text,
@@ -154,7 +160,8 @@ impl LlmProvider for OpenAiCompatible {
         if let Some(key) = &self.api_key {
             http = http.bearer_auth(key);
         }
-        let request_to = |http: reqwest::RequestBuilder, body: Value| async move { post_json(PROVIDER, http, &body).await };
+        let provider = self.provider;
+        let request_to = |http: reqwest::RequestBuilder, body: Value| async move { post_json(provider, http, &body).await };
         let mut body = self.body(request);
         let json = match request_to(http.try_clone().expect("zapytanie bez strumienia da się powtórzyć"), body.clone()).await {
             // Serwer, który nie zna wyłączania rozumowania, odrzuca zapytanie; wtedy pytamy bez tego pola.
@@ -176,11 +183,11 @@ impl LlmProvider for OpenAiCompatible {
         let mut body = self.body(request);
         body["stream"] = json!(true);
         body["stream_options"] = json!({"include_usage": true});
-        let mut response = post_stream(PROVIDER, http, &body).await?;
+        let mut response = post_stream(self.provider, http, &body).await?;
 
         let mut stream = StreamState::default();
         let mut lines = SseLines::default();
-        while let Some(chunk) = response.chunk().await.map_err(|source| LlmError::Http { provider: PROVIDER, source })? {
+        while let Some(chunk) = response.chunk().await.map_err(|source| LlmError::Http { provider: self.provider, source })? {
             for data in lines.push(&chunk) {
                 if let Some(delta) = stream.accept(&data) {
                     let _ = text.send(delta);
@@ -259,7 +266,7 @@ mod tests {
     use crate::testutil::serve_once;
 
     fn provider(base_url: String) -> OpenAiCompatible {
-        OpenAiCompatible { api_key: None, model: "test-model".into(), base_url, effort: None }
+        OpenAiCompatible { provider: OLLAMA, api_key: None, model: "test-model".into(), base_url, effort: None }
     }
 
 #[tokio::test]

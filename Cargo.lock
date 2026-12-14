@@ -349,7 +349,7 @@ dependencies = [
 
 [[package]]
 name = "comes-cli"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -365,13 +365,14 @@ dependencies = [
 
 [[package]]
 name = "comes-core"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "async-trait",
  "chrono",
  "comes-graph",
  "comes-llm",
  "comes-system1",
+ "regex",
  "serde",
  "serde_json",
  "tempfile",
@@ -382,7 +383,7 @@ dependencies = [
 
 [[package]]
 name = "comes-graph"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "petgraph",
  "rusqlite",
@@ -394,11 +395,10 @@ dependencies = [
 
 [[package]]
 name = "comes-ipc"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "async-trait",
  "comes-core",
- "comes-sandbox",
  "serde_json",
  "tempfile",
  "thiserror 2.0.21",
@@ -407,9 +407,10 @@ dependencies = [
 
 [[package]]
 name = "comes-llm"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "async-trait",
+ "regex",
  "reqwest",
  "serde",
  "serde_json",
@@ -418,19 +419,8 @@ dependencies = [
 ]
 
 [[package]]
-name = "comes-sandbox"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "serde",
- "tempfile",
- "thiserror 2.0.21",
- "tokio",
-]
-
-[[package]]
 name = "comes-system1"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "async-trait",
  "reqwest",

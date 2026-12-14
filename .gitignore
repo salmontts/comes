@@ -6,3 +6,8 @@ target/
 .idea/
 .env
 *.log
+
+# lokalne notatki robocze (nie do repo)
+_private/
+__pycache__/
+*.pyc

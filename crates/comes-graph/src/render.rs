@@ -18,7 +18,8 @@ pub fn render(sub: &Subgraph, max_chars: usize) -> String {
     let mut lines: Vec<String> = Vec::new();
     let mut mentioned: HashSet<NodeId> = HashSet::new();
     for e in &sub.edges {
-        lines.push(format!("{} -[{}]-> {}", label(e.from), e.relation, label(e.to)));
+        let suffix = if e.is_active() { "" } else { " [zastąpione]" };
+        lines.push(format!("{} -[{}]-> {}{suffix}", label(e.from), e.relation, label(e.to)));
         mentioned.insert(e.from);
         mentioned.insert(e.to);
     }

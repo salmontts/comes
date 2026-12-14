@@ -1,0 +1,6 @@
+# Wtyczka COMES: cykl snu (nocna konsolidacja pamięci grafowej).
+name = "dream"
+kind = "builtin"
+enabled = true
+load = "on_demand"
+description = "Cykl snu pamięci: audyt sprzeczności faktów, synteza węzłów-wglądów (Insight) między klastrami i poranny Digest."

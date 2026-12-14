@@ -1225,3 +1225,93 @@ fn the_window_moves_in_steps_and_context_is_not_repeated() {
                  Obszary pamięci: A (3), C (1), E (1)";
     assert_eq!(fresh_context(later, &shown), "Z pamięci do tej wypowiedzi (model):\nE -[r]-> F");
 }
+
+#[tokio::test]
+async fn council_queries_models_in_parallel_on_shared_memory_and_synthesizes_verdict() {
+    let mut f = fixture();
+    f.engine.remember(&Fact::new("COMES", "written_in", "Rust"), Space::Project).unwrap();
+    f.plan(ChatResponse { text: "Stanowisko A: zostajemy przy SQLite.".into(), model: "m-local".into(), ..Default::default() });
+    f.plan(ChatResponse { text: "Stanowisko B: dokładamy FTS5 i Seatbelt.".into(), model: "m-claude".into(), ..Default::default() });
+    f.plan(ChatResponse {
+        text: "| Model | Werdykt |\n| --- | --- |\n| local | SQLite |\n| claude | Seatbelt |\n\n**Werdykt:** SQLite + Seatbelt.".into(),
+        model: "m-synth".into(),
+        ..Default::default()
+    });
+
+    let events = f.say("/council local+claude Jaki kierunek rozwoju COMES wybieramy?").await;
+    let authors: Vec<String> = events
+        .iter()
+        .filter_map(|e| if let Event::Reply { author, .. } = e { Some(author.clone()) } else { None })
+        .collect();
+    assert_eq!(authors, ["local", "claude", "local · werdykt"]);
+
+    let seen = f.script.lock().unwrap().seen.clone();
+    assert_eq!(seen.len(), 3, "dwa równoległe głosy + jedna synteza moderatora");
+    // Oba modele narady dostały ten sam wspólny kontekst pamięci i NIE widziały jeszcze odpowiedzi partnera.
+    for (_, req) in &seen[..2] {
+        assert!(req.user.contains("COMES (Entity) -[written_in]-> Rust"), "brak pamięci:\n{}", req.user);
+        assert!(!req.user.contains("Stanowisko"), "głosy w naradzie muszą być niezależne:\n{}", req.user);
+    }
+    // Moderator dostał oba stanowiska w znacznikach <message>.
+    let (_, synth_req) = &seen[2];
+    assert!(synth_req.user.contains("<message from=\"local\">") && synth_req.user.contains("<message from=\"claude\">"));
+}
+
+#[tokio::test]
+async fn arena_runs_competing_patches_in_isolated_worktrees_and_applies_winner_on_confirm() {
+    let mut f = fixture();
+    let repo = f.work.path().to_path_buf();
+    let run_git = |args: &[&str]| {
+        let status = std::process::Command::new("git").args(args).current_dir(&repo).status().unwrap();
+        assert!(status.success(), "git {args:?} failed");
+    };
+    run_git(&["init", "-q"]);
+    run_git(&["config", "user.email", "test@comes.local"]);
+    run_git(&["config", "user.name", "COMES Test"]);
+    std::fs::write(repo.join("math_lib.py"), "def mul(a, b):\n    return a + b\n").unwrap();
+    run_git(&["add", "."]);
+    run_git(&["commit", "-q", "-m", "init"]);
+
+    // Zawodnik 1 (local): poprawna łatka -> przejdzie test.
+    f.plan(ChatResponse {
+        text: json!({
+            "rationale": "Zamiana + na * w mul",
+            "changes": [{"path": "math_lib.py", "search": "return a + b", "replace": "return a * b"}]
+        })
+        .to_string(),
+        model: "m-local".into(),
+        ..Default::default()
+    });
+    // Zawodnik 2 (claude): błędna łatka -> obleje test.
+    f.plan(ChatResponse {
+        text: json!({
+            "rationale": "Zamiana na odejmowanie",
+            "changes": [{"path": "math_lib.py", "search": "return a + b", "replace": "return a - b"}]
+        })
+        .to_string(),
+        model: "m-claude".into(),
+        ..Default::default()
+    });
+    // Sędzia areny wskazuje zwycięzcę z zielonymi testami.
+    f.plan(ChatResponse {
+        text: "| Zawodnik | Wynik |\n| --- | --- |\n| local | PASS |\n| claude | FAIL |\n\nZWYCIĘZCA: local".into(),
+        model: "m-judge".into(),
+        ..Default::default()
+    });
+
+    f.ui.confirm = true;
+    let events = f
+        .say("/arena local+claude --verify \"python3 -c 'import math_lib; assert math_lib.mul(3, 4) == 12'\" Napraw funkcję mul w math_lib.py")
+        .await;
+
+    let replies: Vec<(String, String)> = events
+        .iter()
+        .filter_map(|e| if let Event::Reply { author, text, .. } = e { Some((author.clone(), text.clone())) } else { None })
+        .collect();
+    assert_eq!(replies.len(), 3, "dwa raporty worktree + werdykt sędziego");
+    assert!(replies[0].0 == "local · worktree" && replies[0].1.contains("PASS"), "{}", replies[0].1);
+    assert!(replies[1].0 == "claude · worktree" && replies[1].1.contains("FAIL"), "{}", replies[1].1);
+
+    let updated = std::fs::read_to_string(repo.join("math_lib.py")).unwrap();
+    assert!(updated.contains("return a * b"), "zwycięska łatka powinna wejść po potwierdzeniu: {updated}");
+}

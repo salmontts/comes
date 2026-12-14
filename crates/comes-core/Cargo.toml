@@ -9,6 +9,7 @@ async-trait = "0.1.92"
 chrono = { version = "0.4.45", default-features = false, features = ["clock", "std"] }
 comes-graph = { version = "0.1.0", path = "../comes-graph" }
 comes-llm = { version = "0.1.0", path = "../comes-llm" }
+regex = { version = "1.13.1", default-features = false, features = ["std", "unicode"] }
 comes-system1 = { version = "0.1.0", path = "../comes-system1" }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"

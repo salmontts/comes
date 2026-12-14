@@ -57,11 +57,27 @@ pub fn sync(graph: &mut dyn GraphStore, config: &Config, home: &Path) -> Result<
         graph.upsert_edge(system1, "has_setting", node, 1.0)?;
     }
 
-    let sandbox_status = match config.sandbox.get("vm").and_then(|vm| vm.as_str()) {
-        Some(vm) => format!("maszyna UTM \"{vm}\", tryb jednorazowy"),
-        None => "nieskonfigurowany (brak sandbox.vm)".to_string(),
+    let seatbelt_ok = Path::new("/usr/bin/sandbox-exec").exists();
+    let toolforge_status = if seatbelt_ok {
+        "aktywny (piaskownica Seatbelt, ADR-017)"
+    } else {
+        "wymaga /usr/bin/sandbox-exec (macOS)"
     };
-    for (name, status) in [("ToolForge", "planowany, Etap 3"), ("UTM_Sandbox", sandbox_status.as_str())] {
+    let sandbox_status = match config.sandbox.get("vm").and_then(|vm| vm.as_str()) {
+        Some(vm) => format!("Seatbelt + maszyna UTM \"{vm}\""),
+        None if seatbelt_ok => "macOS Seatbelt (/usr/bin/sandbox-exec, bez sieci i katalogu domowego)".to_string(),
+        None => "brak Seatbelt poza macOS".to_string(),
+    };
+    let veil_status = if config.privacy.veil {
+        "włączony (pseudonimizacja FNV-1a do chmury i w outbound.log)"
+    } else {
+        "wyłączony w config.toml"
+    };
+    for (name, status) in [
+        ("ToolForge", toolforge_status),
+        ("Seatbelt_Sandbox", sandbox_status.as_str()),
+        ("PrivacyVeil", veil_status),
+    ] {
         let module = graph.upsert_node(s, "Module", name)?;
         graph.set_prop(module, "status", status)?;
         graph.upsert_edge(core, "has_module", module, 1.0)?;

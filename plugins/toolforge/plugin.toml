@@ -1,0 +1,9 @@
+# Wtyczka COMES: ToolForge (ADR-005).
+# Model wykuwa własne narzędzia w Pythonie albo sh, testuje je w piaskownicy Seatbelt (bez sieci, bez katalogu
+# domowego, zapis tylko w work/ narzędzia) i instaluje jako wtyczki forge-<nazwa>. Włączenie wykutej wtyczki
+# zawsze wymaga Twojej zgody (plugins_toggle), a zmiana jej kodu – nowej zgody.
+name = "toolforge"
+kind = "builtin"
+enabled = true
+load = "on_demand"
+description = "ToolForge: model sam pisze, testuje w piaskownicy i instaluje nowe narzędzia, gdy ich brakuje."

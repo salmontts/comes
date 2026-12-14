@@ -6,6 +6,7 @@
 mod anthropic;
 mod gemini;
 mod openai;
+pub mod veil;
 #[cfg(test)]
 mod testutil;
 
@@ -17,6 +18,7 @@ use serde::{Deserialize, Serialize};
 pub use anthropic::Anthropic;
 pub use gemini::Gemini;
 pub use openai::OpenAiCompatible;
+pub use veil::{Veil, Veiled};
 
 pub const DEFAULT_OLLAMA_URL: &str = "http://localhost:11434/v1";
 
@@ -232,8 +234,12 @@ pub(crate) async fn post_stream(
 pub enum ProviderKind {
     Anthropic,
     Gemini,
-    /// Lokalny demon Ollama przez API zgodne z OpenAI (ADR-009).
+    /// Lokalny serwer z API zgodnym z OpenAI: Ollama (ADR-009), LM Studio, llama.cpp.
+    /// `provider = "local"` znaczy to samo.
+    #[serde(alias = "local")]
     Ollama,
+    /// Chmurowe API zgodne z OpenAI: OpenAI, OpenRouter, DeepSeek, Groq. Adres w `base_url`.
+    Openai,
 }
 
 impl ProviderKind {
@@ -268,6 +274,7 @@ pub fn key_env(config: &ModelConfig) -> Option<String> {
     let default = match config.provider {
         ProviderKind::Anthropic => Some("ANTHROPIC_API_KEY"),
         ProviderKind::Gemini => Some("GEMINI_API_KEY"),
+        ProviderKind::Openai => Some("OPENAI_API_KEY"),
         ProviderKind::Ollama => None,
     };
     config.api_key_env.clone().or(default.map(String::from))
@@ -302,7 +309,15 @@ pub fn build_with(config: &ModelConfig, lookup: &dyn Fn(&str) -> Option<String>)
             model: config.model.clone(),
             base_url: config.base_url.clone().unwrap_or_else(|| gemini::DEFAULT_URL.into()),
         }),
+        ProviderKind::Openai => Box::new(OpenAiCompatible {
+            provider: openai::OPENAI,
+            api_key: Some(key("OPENAI_API_KEY")?),
+            model: config.model.clone(),
+            base_url: config.base_url.clone().unwrap_or_else(|| openai::DEFAULT_OPENAI_URL.into()),
+            effort: config.effort.clone(),
+        }),
         ProviderKind::Ollama => Box::new(OpenAiCompatible {
+            provider: openai::OLLAMA,
             // Ollama nie wymaga klucza; zmienna jest opcjonalna.
             api_key: config.api_key_env.as_deref().and_then(lookup),
             model: config.model.clone(),
@@ -333,7 +348,7 @@ pub async fn check(config: &ModelConfig) -> Readiness {
 /// Jak [`check`], ale klucze podaje wywołujący.
 pub async fn check_with(config: &ModelConfig, lookup: &dyn Fn(&str) -> Option<String>) -> Readiness {
     match config.provider {
-        ProviderKind::Anthropic | ProviderKind::Gemini => {
+        ProviderKind::Anthropic | ProviderKind::Gemini | ProviderKind::Openai => {
             let name = key_env(config).unwrap_or_default();
             match lookup(&name) {
                 Some(_) => Readiness::Ready,
@@ -403,4 +418,35 @@ pub(crate) async fn post_json(
         provider,
         detail: "odpowiedź nie jest poprawnym JSON-em".into(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(toml_text: &str) -> ModelConfig {
+        let value: serde_json::Value = serde_json::from_str(toml_text).unwrap();
+        serde_json::from_value(value).unwrap()
+    }
+
+    #[test]
+    fn openai_provider_is_cloud_and_needs_a_key() {
+        let config = parse(r#"{"provider": "openai", "model": "deepseek-chat", "base_url": "https://api.deepseek.com/v1", "api_key_env": "DEEPSEEK_API_KEY"}"#);
+        assert_eq!(config.provider, ProviderKind::Openai);
+        assert!(config.provider.is_cloud());
+        assert_eq!(key_env(&config).as_deref(), Some("DEEPSEEK_API_KEY"));
+        assert!(matches!(build_with(&config, &|_| None), Err(LlmError::MissingApiKey(ref n)) if n == "DEEPSEEK_API_KEY"));
+        assert!(build_with(&config, &|_| Some("k".into())).is_ok());
+
+        let default = parse(r#"{"provider": "openai", "model": "gpt"}"#);
+        assert_eq!(key_env(&default).as_deref(), Some("OPENAI_API_KEY"));
+    }
+
+    #[test]
+    fn local_is_an_alias_for_a_local_openai_compatible_server() {
+        let config = parse(r#"{"provider": "local", "model": "qwen", "base_url": "http://localhost:1234/v1"}"#);
+        assert_eq!(config.provider, ProviderKind::Ollama);
+        assert!(!config.provider.is_cloud());
+        assert!(build_with(&config, &|_| None).is_ok(), "lokalny serwer nie wymaga klucza");
+    }
 }

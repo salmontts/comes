@@ -14,7 +14,7 @@ mod router;
 mod session;
 mod system;
 
-pub use comes_graph::{Activated, Edge, GraphStore, Node, NodeId, Space, SqliteGraph, Subgraph};
+pub use comes_graph::{Activated, Edge, GraphDiff, GraphSnapshot, GraphStore, Node, NodeId, Space, SqliteGraph, Subgraph};
 pub use comes_llm::{
     ChatMessage, ChatRequest, ChatResponse, LlmError, LlmProvider, ModelConfig, ProviderKind, Readiness, ToolCall, ToolDefinition,
     ToolResult,
@@ -25,7 +25,10 @@ pub use diagnose::Check;
 pub use engine::{tag_message, Answer, Context, Engine, Fact, Handoff, ProviderFactory, Said};
 pub use extract::parse_facts;
 pub use router::{Depth, Intent, Route};
-pub use modules::{CONSOLIDATE_MARK, SCOUT_MARK, TIDY_MARK, Ctx, Job, Load, Exchange, ExternalModule, FilesystemModule, MemoryModule, Module, Plugin, PluginKind, PluginState, Plugins, SpacelithiumModule, ToolOutcome};
+pub use modules::{
+    worktree, CONSOLIDATE_MARK, DREAM_MARK, SCOUT_MARK, TIDY_MARK, Ctx, DreamAudit, DreamModule, Exchange, ExternalModule,
+    FilesystemModule, Job, Load, MemoryModule, Module, Plugin, PluginKind, PluginState, Plugins, SpacelithiumModule, ToolOutcome,
+};
 pub use session::{Event, Layout, Session, SessionSink, HELP, MAX_TOOL_ROUNDS};
 pub use handoff::{ConfiguredTarget, HandoffConfig, HandoffTarget, Profile, SinkKind};
 

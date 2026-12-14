@@ -4,9 +4,9 @@
 //! uprawnienia zmienia tylko użytkownik (ADR-010).
 
 use async_trait::async_trait;
-use comes_sandbox::{Sandbox, SandboxConfig, SandboxError, UtmSandbox};
 use comes_core::{
-    Answer, Context, CoreError, Engine, Fact, GraphStore, HandoffTarget, Intent, Route, SinkKind, Space,
+    Answer, Context, CoreError, Ctx, Engine, Event, Fact, GraphStore, HandoffTarget, Intent, MemoryModule, Module, Route,
+    SinkKind, Space,
 };
 use serde_json::{json, Value};
 
@@ -20,33 +20,22 @@ pub const METHODS: &[&str] = &[
     "memory.forget",
     "memory.context",
     "memory.graph",
+    "memory.tools",
+    "memory.tool",
     "router.route",
     "session.ask",
     "session.do",
     "handoff.send",
     "handoff.targets",
     "models.list",
-    "sandbox.status",
-    "sandbox.start",
-    "sandbox.stop",
-    "sandbox.exec",
 ];
 
 type Rpc<T> = Result<T, RpcError>;
 
-fn sandbox_error(e: SandboxError) -> RpcError {
-    RpcError { code: crate::CORE_ERROR, message: e.to_string() }
-}
-
-/// Sekcja `[sandbox]` z konfiguracji rdzenia, który sam jej nie interpretuje.
-fn sandbox_config(engine: &Engine) -> Rpc<SandboxConfig> {
-    let section = serde_json::to_value(&engine.config().sandbox).map_err(|e| RpcError::invalid_params(e.to_string()))?;
-    serde_json::from_value(section).map_err(|e| RpcError { code: crate::CORE_ERROR, message: format!("[sandbox] w config.toml: {e}") })
-}
-
-fn sandbox(engine: &Engine) -> Rpc<UtmSandbox> {
-    let home = engine.home().ok_or_else(|| RpcError { code: crate::CORE_ERROR, message: "piaskownica wymaga katalogu danych".into() })?;
-    UtmSandbox::new(&sandbox_config(engine)?, &home.join("sandbox.session")).map_err(sandbox_error)
+/// Narzędzia wtyczki pamięci dostępne z zewnątrz (`memory.tool`, `comes mcp-serve`). Bez `memory_forget`
+/// i `memory_tidy`: usuwanie wymaga zgody użytkownika w rozmowie, a nakładka nie umie o nią zapytać.
+fn exported_memory_tool(name: &str) -> bool {
+    name.starts_with("memory_") && !matches!(name, "memory_forget" | "memory_tidy")
 }
 
 fn text<'a>(params: &'a Value, key: &str) -> Rpc<&'a str> {
@@ -231,6 +220,9 @@ pub async fn dispatch(engine: &mut Engine, method: &str, params: &Value) -> Rpc<
                 .iter()
                 .filter_map(|e| Some(json!({
                     "from": name(e.from)?, "relation": e.relation, "weight": e.weight, "to": name(e.to)?,
+                    // Fakt zastąpiony nowszym zostaje w grafie (historia), ale klient musi go odróżnić.
+                    "active": e.is_active(), "superseded_at": e.superseded_at,
+                    "superseded_by": e.superseded_by.and_then(name),
                 })))
                 .collect();
             let nodes: Vec<Value> = nodes
@@ -238,6 +230,33 @@ pub async fn dispatch(engine: &mut Engine, method: &str, params: &Value) -> Rpc<
                 .map(|n| json!({ "space": n.space.as_str(), "name": n.name, "kind": n.kind, "props": n.props }))
                 .collect();
             Ok(json!({ "nodes": nodes, "edges": edges }))
+        }
+        "memory.tools" => {
+            let tools: Vec<Value> = MemoryModule
+                .tools()
+                .into_iter()
+                .filter(|t| exported_memory_tool(&t.name))
+                .map(|t| json!({ "name": t.name, "description": t.description, "parameters": t.parameters }))
+                .collect();
+            Ok(json!({ "tools": tools }))
+        }
+        "memory.tool" => {
+            let tool = text(params, "tool")?;
+            if !exported_memory_tool(tool) || !MemoryModule.tools().iter().any(|t| t.name == tool) {
+                return Err(RpcError::invalid_params(format!("narzędzie \"{tool}\" nie jest udostępnione na zewnątrz")));
+            }
+            let arguments = match params.get("arguments") {
+                None | Some(Value::Null) => json!({}),
+                Some(v @ Value::Object(_)) => v.clone(),
+                Some(_) => return Err(RpcError::invalid_params("parametr \"arguments\" musi być obiektem")),
+            };
+            // Nakładka nie odpowiada na pytania o zgodę, więc wszystko, co jej wymaga, zostaje odrzucone.
+            let mut sink = |_event: Event| {};
+            let outcome = MemoryModule.call(engine, &mut sink, &Ctx::default(), tool, &arguments).await;
+            Ok(match outcome {
+                Ok(text) => json!({ "ok": true, "text": text }),
+                Err(text) => json!({ "ok": false, "text": text }),
+            })
         }
         "router.route" => Ok(route_json(&engine.route(text(params, "text")?).await?)),
         "session.ask" => {
@@ -297,50 +316,33 @@ pub async fn dispatch(engine: &mut Engine, method: &str, params: &Value) -> Rpc<
                 .collect();
             Ok(json!({ "models": models }))
         }
-        "sandbox.status" => {
-            let config = &sandbox_config(engine)?;
-            // Lista maszyn pomaga wybrać sandbox.vm, więc pokazujemy ją także bez konfiguracji.
-            let (machines, problem) = match UtmSandbox::list(config).await {
-                Ok(list) => (list, None),
-                Err(e) => (Vec::new(), Some(e.to_string())),
-            };
-            let machines: Vec<Value> = machines
-                .iter()
-                .map(|m| json!({ "name": m.name, "uuid": m.uuid, "state": m.state.as_str() }))
-                .collect();
-            let state = match (&config.vm, &problem) {
-                (Some(_), None) => Some(sandbox(engine)?.state().await.map_err(sandbox_error)?.as_str()),
-                _ => None,
-            };
-            Ok(json!({ "vm": config.vm, "state": state, "machines": machines, "problem": problem }))
-        }
-        "sandbox.start" | "sandbox.stop" => {
-            let sandbox = sandbox(engine)?;
-            if method == "sandbox.start" {
-                sandbox.start().await.map_err(sandbox_error)?;
-            } else {
-                sandbox.stop().await.map_err(sandbox_error)?;
-            }
-            Ok(json!({ "vm": sandbox.name(), "state": sandbox.state().await.map_err(sandbox_error)?.as_str() }))
-        }
-        "sandbox.exec" => {
-            let command: Vec<String> = match params.get("command") {
-                Some(Value::Array(parts)) if !parts.is_empty() && parts.iter().all(Value::is_string) => {
-                    parts.iter().filter_map(Value::as_str).map(str::to_string).collect()
-                }
-                _ => return Err(RpcError::invalid_params("parametr \"command\" musi być niepustą listą tekstów")),
-            };
-            let env: Vec<(String, String)> = match params.get("env") {
-                None | Some(Value::Null) => Vec::new(),
-                Some(Value::Object(map)) if map.values().all(Value::is_string) => {
-                    map.iter().map(|(k, v)| (k.clone(), v.as_str().unwrap_or_default().to_string())).collect()
-                }
-                Some(_) => return Err(RpcError::invalid_params("parametr \"env\" musi być obiektem z tekstami")),
-            };
-            let stdin = opt_text(params, "stdin")?;
-            let out = sandbox(engine)?.exec(&command, &env, stdin.map(str::as_bytes)).await.map_err(sandbox_error)?;
-            Ok(json!({ "status": out.status, "stdout": out.stdout, "stderr": out.stderr }))
-        }
         other => Err(RpcError::new(METHOD_NOT_FOUND, format!("nieznana metoda \"{other}\""))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `memory.graph` odróżnia fakty zastąpione nowszymi od aktualnych.
+    #[tokio::test]
+    async fn graph_marks_superseded_edges() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut engine = Engine::open(dir.path()).unwrap();
+        for object in ["Postgres", "SQLite"] {
+            engine.remember(&Fact::new("COMES", "uses_database", object), Space::Project).unwrap();
+        }
+        let id = |e: &Engine, n: &str| e.graph().find_node(Space::Project, n).unwrap().unwrap().id;
+        let (comes, pg, sqlite) = (id(&engine, "COMES"), id(&engine, "Postgres"), id(&engine, "SQLite"));
+        assert!(engine.graph_mut().supersede_edge(comes, "uses_database", pg, sqlite, 1.0).unwrap());
+
+        let graph = dispatch(&mut engine, "memory.graph", &json!({ "space": "project" })).await.unwrap();
+        let edge = |to: &str| graph["edges"].as_array().unwrap().iter().find(|e| e["to"] == to).cloned().unwrap();
+        let (old, new) = (edge("Postgres"), edge("SQLite"));
+        assert_eq!(old["active"], false);
+        assert!(old["superseded_at"].as_i64().unwrap() > 0);
+        assert_eq!(old["superseded_by"], "SQLite");
+        assert_eq!((new["active"].as_bool(), new["superseded_at"].as_i64()), (Some(true), Some(0)));
+        assert!(new["superseded_by"].is_null());
     }
 }

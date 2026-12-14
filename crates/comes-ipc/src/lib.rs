@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 use serde_json::{json, Value};
 
 pub use client::{Client, ClientError};
-pub use server::{serve, ServeError};
+pub use server::{serve, serve_with_web, ServeError, DEFAULT_WEB_PORT};
 
 /// Nazwa pliku gniazda w katalogu danych.
 pub const SOCKET_NAME: &str = "comes.sock";

@@ -1,9 +1,11 @@
 [workspace]
 resolver = "2"
 members = ["crates/*"]
+# Zamrożona piaskownica UTM (bez agenta gościa). Kod zostaje w repo, ale nie w buildzie.
+exclude = ["crates/comes-sandbox"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.3.0"
 edition = "2021"
 license = "MIT"
 

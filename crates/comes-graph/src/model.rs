@@ -74,4 +74,44 @@ pub struct Edge {
     pub created_at: i64,
     #[serde(default)]
     pub updated_at: i64,
+    /// Czas zastąpienia faktu przez nowszy (`0` oznacza fakt nadal aktualny).
+    #[serde(default)]
+    pub superseded_at: i64,
+    /// Węzeł docelowy nowszego faktu o tym samym podmiocie i relacji, który zastąpił ten fakt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub superseded_by: Option<NodeId>,
+}
+
+impl Edge {
+    /// Czy fakt nadal obowiązuje (nie został zastąpiony nowszym ustaleniem).
+    pub fn is_active(&self) -> bool {
+        self.superseded_at == 0
+    }
+
+    /// Czy fakt obowiązywał w chwili `ts` (sekundy Unix): powstał nie później niż `ts`
+    /// i nie był jeszcze wtedy zastąpiony.
+    pub fn is_active_at(&self, ts: i64) -> bool {
+        self.created_at <= ts && (self.superseded_at == 0 || self.superseded_at > ts)
+    }
+}
+
+/// Bitemporalna migawka stanu wiedzy w chwili `at` (sekundy od epoki Unix).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct GraphSnapshot {
+    pub at: i64,
+    pub nodes: Vec<Node>,
+    pub edges: Vec<Edge>,
+}
+
+/// Różnica stanu wiedzy między dwiema chwilami `from_ts` i `to_ts` (`from_ts <= to_ts`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct GraphDiff {
+    pub from_ts: i64,
+    pub to_ts: i64,
+    /// Węzły utworzone w przedziale `(from_ts, to_ts]`.
+    pub added_nodes: Vec<Node>,
+    /// Fakty, które pojawiły się w `(from_ts, to_ts]` i nadal obowiązują w chwili `to_ts`.
+    pub added_edges: Vec<Edge>,
+    /// Fakty, które obowiązywały w `from_ts` (albo powstały po nim), lecz zostały zastąpione do `to_ts`.
+    pub superseded_edges: Vec<Edge>,
 }

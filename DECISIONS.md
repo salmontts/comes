@@ -1,6 +1,6 @@
 # COMES: REJESTR DECYZJI ARCHITEKTONICZNYCH (ADR)
 
-> Rozstrzygnięcia ryzyk z sekcji 4 `CONVERSATION_CHRONICLE_AND_HANDOFF.md`.
+> Rozstrzygnięcia ryzyk projektowych zebranych na starcie projektu.
 > Data: 10 listopada 2026 r. Status każdej decyzji: **Przyjęta**, chyba że zaznaczono inaczej.
 > Zasada nadrzędna: każda zewnętrzna zależność stoi za traitem, więc decyzja dotyczy *domyślnej implementacji*, nie zamyka drogi.
 
@@ -106,6 +106,8 @@ autonomy = "confirm_diff"   # "confirm_diff" | "full_auto_in_sandbox"
 - Zmiana kodu lub manifestu zarejestrowanego narzędzia = ponowna weryfikacja (hash w rejestrze).
 - Etap realizacji bez zmian: Etap 3.
 
+> **Aktualizacja 12.12.2026 (ADR-017):** pierwsza działająca wersja ToolForge testuje i uruchamia narzędzia w piaskownicy **Seatbelt** zamiast UTM. Rejestracja zawsze idzie przez zgodę użytkownika (`plugins_toggle`) z odciskiem FNV-1a, czyli odpowiednik `confirm_diff`. UTM zostaje jako przyszła, mocniejsza izolacja.
+
 **Piaskownica – realizacja (10.11.2026):**
 - Crate `comes-sandbox`: trait `Sandbox` (`state`, `start`, `stop`, `exec`, `push`, `pull`) i `UtmSandbox` nad `utmctl`. ToolForge będzie korzystał z traitu, nie z UTM wprost.
 - **Tryb jednorazowy jest obowiązkowy:** start zawsze z `--disposable`. Polecenia idą tylko do maszyny uruchomionej tak przez COMES (znacznik `sandbox.session` w katalogu danych). Maszyna uruchomiona przez użytkownika jest odrzucana i nie jest zatrzymywana.
@@ -175,7 +177,7 @@ Metryki mierzone od Etapu 1 (RSS w spoczynku, czas startu, latencja decyzji Syst
 
 **Idea:** luźna burza mózgów z tanim modelem → destylacja ustaleń do grafu i zwięzłej specyfikacji → `comes handoff --to <model> --task "..."` wysyła do mocnego modelu tylko ekstrakt (rząd 1000 tokenów zamiast dziesiątek tysięcy). Dalej: dual-pane i tryb debaty AI-to-AI (`comes debate`).
 
-**Realizacja (po `NOTE_TO_CLAUDE_02.md`):** odbiorcą nie musi być Claude. Każdy cel implementuje trait `HandoffTarget` z `comes-core`: `name()`, `format_payload()` i `dispatch()`, który zwraca `CoreError`, a nie `anyhow`. Wbudowany `ConfiguredTarget` składa się z profilu formatowania (`code`, `ui`, `plain`) i miejsca dostarczenia (`clipboard`, `file`, `stdout`), konfigurowanych w `[handoff.<nazwa>]`. Destylacja jest deterministyczna: zadanie plus fakty wycięte z grafu, bez wywołania modelu. Każde przekazanie trafia do `outbound.log`.
+**Realizacja:** odbiorcą nie musi być Claude. Każdy cel implementuje trait `HandoffTarget` z `comes-core`: `name()`, `format_payload()` i `dispatch()`, który zwraca `CoreError`, a nie `anyhow`. Wbudowany `ConfiguredTarget` składa się z profilu formatowania (`code`, `ui`, `plain`) i miejsca dostarczenia (`clipboard`, `file`, `stdout`), konfigurowanych w `[handoff.<nazwa>]`. Destylacja jest deterministyczna: zadanie plus fakty wycięte z grafu, bez wywołania modelu. Każde przekazanie trafia do `outbound.log`.
 
 **Wpływ na MVP:** ten mechanizm sprawdza się już w „teście bojowym” Etapu 1, który polega na zapisaniu faktu w grafie i odczytaniu go przez inny model bez historii czatu. Handoff to ten sam przepływ z poleceniem CLI na wierzchu. Model w poleceniu wskazuje się aliasem z configu, nie nazwą wersji na sztywno (ADR-007).
 
@@ -183,7 +185,7 @@ Metryki mierzone od Etapu 1 (RSS w spoczynku, czas startu, latencja decyzji Syst
 
 ## ADR-012: Rozmowa jako główne wejście, ksywki modeli i sesje wielomodelowe
 
-**Źródło:** `NOTE_TO_CLAUDE_04.md` (Gemini + Adrian), potwierdzona przez Adriana na czacie 12.11.2026.
+**Źródło:** ustalenia projektowe z 12.11.2026.
 
 **Decyzja:** `comes` bez argumentów otwiera rozmowę. Podkomendy zostają dla skryptów i diagnostyki. Rozmową zarządza `comes_core::Session`, która nie zna interfejsu: zdarzenia oddaje przez trait `SessionSink`, więc tryb liniowy, przyszłe okno TUI i testy używają tego samego kodu.
 
@@ -221,7 +223,7 @@ Metryki mierzone od Etapu 1 (RSS w spoczynku, czas startu, latencja decyzji Syst
 
 ## ADR-013: Rdzeń z narzędziami zamiast zgadywania zdań
 
-**Źródło:** `NOTE_TO_CLAUDE_05.md` (Gemini + Adrian) i ustalenia z Adrianem na czacie 13.11.2026.
+**Źródło:** ustalenia projektowe z 13.11.2026.
 
 **Powód:** w pierwszym teście okna model nie umiał odpowiedzieć na „jakie mam modele do dyspozycji” ani na „can you set api key for gemini?”. Nie miał narzędzi ani wiedzy o sobie, a polecenia były zgadywane po prefiksach zdań (`parse_command`, reguły Systemu 1), co działało tylko dla przewidzianych sformułowań.
 
@@ -355,6 +357,24 @@ W prawdziwej rozmowie z siedmiu tur na nowej wersji z pamięci podręcznej przys
 **Zweryfikowane:** 150 testów, w tym test, że kolejne zapytania rozmowy (także z narzędziami i pracą pamięci w tle) zaczynają się co do znaku tak jak poprzednie, oraz atrapa serwera MCP w powłoce (lista w dwóch częściach, powiadomienia, pytanie serwera, zawieszenie, błąd, brak zmiennej). Na żywo z lokalnym `qwen3.8`: serwer notatek napisany na oficjalnym SDK MCP dla Pythona (2.3.0, ze środowiska Hermesa, nic nie było pobierane). Model sam włączył wtyczkę, wywołał dwa narzędzia odczytu bez pytania, a przed narzędziem zapisu COMES poprosił o zgodę.
 
 **Nie zweryfikowane:** pamięć podręczna u Claude (brak klucza) i u Gemini (sprawdzi Adrian; liczba pojawi się pod odpowiedzią); serwery MCP w Node i Go (na maszynie nie ma Node).
+
+---
+
+## ADR-017: ToolForge w Seatbelt i COMES jako serwer MCP (12.12.2026)
+
+**ToolForge (`modules/toolforge.rs`, wtyczka `toolforge`, na żądanie).** Model wywołuje `toolforge_forge(name, description, language, code, parameters, required, tests)`. Kod trafia do `plugins/.forge/<nazwa>/` i każdy test biegnie pod `sandbox-exec` z profilem `sandbox.sb`, w którym:
+- nie ma ruchu IP (wyjście ani nasłuch, także localhost),
+- nie da się czytać ani zapisywać katalogu domowego ani katalogu danych COMES, poza własnym katalogiem narzędzia,
+- zapis jest możliwy tylko w `work/` narzędzia i w katalogach tymczasowych,
+- środowisko jest wyczyszczone (zostają PATH, HOME, LANG, LC_ALL, TMPDIR).
+
+Czerwone testy wracają do modelu z wyjściem i stderr, a model poprawia kod kolejnym wywołaniem (najwyżej 8 prób na narzędzie w rozmowie). Zielone testy instalują narzędzie jako zwykłą wtyczkę zewnętrzną `plugins/forge-<nazwa>/`, której `command` to `sandbox-exec -f sandbox.sb`. Narzędzie działa więc w tej samej piaskownicy także po instalacji. Hot-reload zapewniają istniejące `plugins_reload` i `plugins_toggle`; włączenie wymaga zgody użytkownika i zatwierdza odcisk całego katalogu, łącznie z profilem.
+
+**Świadome ograniczenia:** tylko Python i sh. Odczyt plików systemowych poza domem jest dozwolony (bez tego nie działa interpreter). Narzędzia nie dostaną sieci ani dostępu do plików w domu; jeśli będzie trzeba, zrobi się to osobną flagą w manifeście, za zgodą.
+
+**`comes mcp-serve` (`comes-cli/src/mcp_serve.rs`).** Serwer MCP na stdio (JSON-RPC, wersje 2025-06-18 / 2025-03-26 / 2024-11-05, tylko narzędzia). Nie ma własnej logiki: każde narzędzie to metoda rdzenia przez demona (`comes serve`), jeśli działa, albo przez silnik otwarty w procesie. Nowe metody rdzenia `memory.tools` i `memory.tool` wystawiają narzędzia wtyczki pamięci, bez `memory_forget` i `memory_tidy`, bo nakładka nie umie zapytać o zgodę. Każde nowe `memory_*` (np. `memory_asof`) pojawia się w MCP automatycznie. Dochodzą `comes_context` (wycinek grafu, bez modelu) i `comes_ask` (pytanie do modelu COMES; jeśli to model chmurowy, dane opuszczają maszynę). Podpięcie: `claude mcp add comes -- comes mcp-serve`.
+
+**Zweryfikowane:** testy jednostkowe protokołu, E2E przez stdio na świeżym katalogu danych (handshake, `tools/list`, `memory_search`, `memory_save`, `comes_context`, odrzucenie `memory_forget`), testy ToolForge z prawdziwym `sandbox-exec` (pętla naprawy, instalacja, poprawność manifestu oraz sonda, która nie dostała się do `.env`, sieci ani katalogu domowego).
 
 ---
 

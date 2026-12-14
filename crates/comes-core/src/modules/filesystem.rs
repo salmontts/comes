@@ -5,7 +5,8 @@
 //! - czytanie poza nim wymaga zgody, która obowiązuje dla tego katalogu do końca rozmowy,
 //! - pliki wyglądające na sekrety wymagają zgody za każdym razem,
 //! - plik z kluczami API COMES nie jest czytany ani zapisywany nigdy,
-//! - każdy zapis i każda edycja wymagają zgody.
+//! - każdy zapis i każda edycja wymagają zgody,
+//! - zapis i edycję z tej rozmowy da się cofnąć (`fs_undo`), o ile nikt nie zmienił pliku w międzyczasie.
 
 use std::cell::RefCell;
 use std::path::{Component, Path, PathBuf};
@@ -26,6 +27,8 @@ const WRITE_BYTES: usize = 2 * 1024 * 1024;
 const SEARCH_MATCHES: usize = 100;
 const SEARCH_FILES: usize = 5_000;
 const SEARCH_FILE_BYTES: u64 = 1024 * 1024;
+/// Ile zmian z rozmowy pamięta `fs_undo`.
+const UNDO_STEPS: usize = 50;
 const DEFAULT_IGNORE: [&str; 7] = ["target", ".git", "node_modules", ".idea", ".DS_Store", "__pycache__", ".venv"];
 /// Nazwy plików i katalogów, które zwykle zawierają sekrety.
 const SECRET_NAMES: [&str; 9] = [".netrc", ".npmrc", ".pypirc", "id_rsa", "id_ed25519", "id_ecdsa", "credentials", "credentials.json", "secrets.json"];
@@ -74,6 +77,45 @@ pub struct FilesystemModule {
     ignore: Vec<String>,
     /// Katalogi poza katalogiem roboczym, na których czytanie użytkownik pozwolił w tej rozmowie.
     approved: RefCell<Vec<PathBuf>>,
+    /// Zmiany z tej rozmowy, od najstarszej. Ostatnią cofa `fs_undo`.
+    undo: RefCell<Vec<Change>>,
+}
+
+/// Jeden zapis albo edycja: co było w pliku przed nią i co po niej.
+struct Change {
+    path: PathBuf,
+    /// `None`: pliku wcześniej nie było.
+    before: Option<String>,
+    after: String,
+}
+
+/// Czego szukać w treści plików.
+enum Needle {
+    Text(String),
+    Regex(regex::Regex),
+}
+
+impl Needle {
+    fn new(pattern: &str, regex: bool) -> Result<Self, String> {
+        if regex {
+            // Limit rozmiaru chroni przed wzorcem, którego automat zjadłby całą pamięć.
+            regex::RegexBuilder::new(pattern)
+                .case_insensitive(true)
+                .size_limit(1 << 20)
+                .build()
+                .map(Needle::Regex)
+                .map_err(|e| format!("Niepoprawne wyrażenie regularne: {e}"))
+        } else {
+            Ok(Needle::Text(pattern.to_lowercase()))
+        }
+    }
+
+    fn matches(&self, line: &str) -> bool {
+        match self {
+            Needle::Text(text) => line.to_lowercase().contains(text),
+            Needle::Regex(regex) => regex.is_match(line),
+        }
+    }
 }
 
 impl FilesystemModule {
@@ -82,7 +124,7 @@ impl FilesystemModule {
             Some(names) => names.iter().filter_map(|n| n.as_str()).map(String::from).collect(),
             None => DEFAULT_IGNORE.iter().map(|n| n.to_string()).collect(),
         };
-        Self { root: canonical(&env.cwd), home: env.home.as_deref().map(canonical), ignore, approved: RefCell::new(Vec::new()) }
+        Self { root: canonical(&env.cwd), home: env.home.as_deref().map(canonical), ignore, approved: RefCell::new(Vec::new()), undo: RefCell::new(Vec::new()) }
     }
 
     fn resolve(&self, raw: &str) -> PathBuf {
@@ -230,8 +272,7 @@ impl FilesystemModule {
         Ok(out)
     }
 
-    fn search(&self, base: &Path, pattern: &str) -> String {
-        let needle = pattern.to_lowercase();
+    fn search(&self, base: &Path, pattern: &str, needle: &Needle) -> String {
         let mut stack = vec![base.to_path_buf()];
         let (mut matches, mut files_hit, mut scanned, mut cut) = (Vec::new(), 0, 0, false);
         while let Some(path) = stack.pop() {
@@ -257,7 +298,7 @@ impl FilesystemModule {
             let shown = path.strip_prefix(base).ok().filter(|p| !p.as_os_str().is_empty()).unwrap_or(&path).display().to_string();
             let before = matches.len();
             for (number, line) in text.lines().enumerate() {
-                if line.to_lowercase().contains(&needle) {
+                if needle.matches(line) {
                     matches.push(format!("{shown}:{}: {}", number + 1, clip(line.trim(), 200)));
                     if matches.len() >= SEARCH_MATCHES {
                         cut = true;
@@ -319,6 +360,7 @@ impl FilesystemModule {
             std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
         }
         std::fs::write(path, content).map_err(|e| format!("{}: {e}", path.display()))?;
+        self.remember(path, existing, content.to_string());
         Ok(format!("Zapisano {} ({} linii).", path.display(), content.lines().count()))
     }
 
@@ -348,8 +390,51 @@ impl FilesystemModule {
         if !ui.confirm(&question).await {
             return Err("Użytkownik nie zgodził się na zmianę. Plik nie został zmieniony.".into());
         }
-        std::fs::write(path, text.replacen(old, new, 1)).map_err(|e| format!("{}: {e}", path.display()))?;
+        let changed = text.replacen(old, new, 1);
+        std::fs::write(path, &changed).map_err(|e| format!("{}: {e}", path.display()))?;
+        self.remember(path, Some(text), changed);
         Ok(format!("Zmieniono {}.", path.display()))
+    }
+
+    fn remember(&self, path: &Path, before: Option<String>, after: String) {
+        let mut undo = self.undo.borrow_mut();
+        undo.push(Change { path: path.to_path_buf(), before, after });
+        if undo.len() > UNDO_STEPS {
+            undo.remove(0);
+        }
+    }
+
+    /// Cofa ostatnią zmianę z tej rozmowy. Odmawia, gdy plik od tego czasu zmienił ktoś inny.
+    async fn undo(&self, ui: &mut dyn SessionSink) -> ToolOutcome {
+        let Some(change) = self.undo.borrow_mut().pop() else {
+            return Err("W tej rozmowie nie zmieniłem jeszcze żadnego pliku (albo wszystko już cofnięto).".into());
+        };
+        let current = std::fs::read_to_string(&change.path).ok();
+        if current.as_deref() != Some(change.after.as_str()) {
+            return Err(format!(
+                "{} zmienił się od mojej ostatniej zmiany (albo zniknął). Nie cofam, żeby nie skasować cudzej pracy.",
+                change.path.display()
+            ));
+        }
+        let what = match &change.before {
+            Some(before) => format!("Przywrócić poprzednią treść pliku {} ({} linii)?", change.path.display(), before.lines().count()),
+            None => format!("Usunąć plik {}, który utworzyłem w tej rozmowie?", change.path.display()),
+        };
+        if !ui.confirm(&what).await {
+            self.undo.borrow_mut().push(change);
+            return Err("Użytkownik nie zgodził się na cofnięcie. Plik nie został zmieniony.".into());
+        }
+        let left = self.undo.borrow().len();
+        match &change.before {
+            Some(before) => {
+                std::fs::write(&change.path, before).map_err(|e| format!("{}: {e}", change.path.display()))?;
+                Ok(format!("Przywrócono poprzednią treść {}. Do cofnięcia zostało zmian: {left}.", change.path.display()))
+            }
+            None => {
+                std::fs::remove_file(&change.path).map_err(|e| format!("{}: {e}", change.path.display()))?;
+                Ok(format!("Usunięto {}. Do cofnięcia zostało zmian: {left}.", change.path.display()))
+            }
+        }
     }
 }
 
@@ -363,7 +448,7 @@ impl Module for FilesystemModule {
         format!(
             "Masz dostęp do plików na komputerze użytkownika. Ścieżki względne liczą się od katalogu roboczego {}. \
              fs_tree pokazuje strukturę katalogu, fs_read czyta plik z numerami linii, fs_search szuka tekstu w treści plików. \
-             fs_write tworzy albo nadpisuje plik, fs_edit zamienia jeden fragment pliku na inny. Zapis i edycja wymagają zgody \
+             fs_write tworzy albo nadpisuje plik, fs_edit zamienia jeden fragment pliku na inny, fs_undo cofa ostatnią zmianę z tej rozmowy. Zapis i edycja wymagają zgody \
              użytkownika, więc najpierw powiedz krótko, co i po co zmieniasz, a zanim zmienisz plik, przeczytaj go. \
              Czytanie poza katalogiem roboczym też wymaga zgody.",
             self.root.display()
@@ -392,7 +477,8 @@ impl Module for FilesystemModule {
                 "fs_search",
                 "Szuka tekstu w treści plików w katalogu, bez rozróżniania wielkości liter. Zwraca plik, numer linii i linię.",
                 json!({"path": path("Katalog albo plik (domyślnie katalog roboczy)"),
-                       "pattern": {"type": "string", "description": "Szukany tekst (dosłownie, nie wyrażenie regularne)"}}),
+                       "pattern": {"type": "string", "description": "Szukany tekst (dosłownie, chyba że regex=true)"},
+                       "regex": {"type": "boolean", "description": "Traktuj pattern jako wyrażenie regularne (składnia Rust regex), np. \"fn \\w+_test\""}}),
                 &["pattern"],
             ),
             tool(
@@ -408,6 +494,12 @@ impl Module for FilesystemModule {
                        "old_text": {"type": "string", "description": "Fragment do zastąpienia, dokładnie jak w pliku"},
                        "new_text": {"type": "string", "description": "Nowa treść tego fragmentu"}}),
                 &["path", "old_text", "new_text"],
+            ),
+            tool(
+                "fs_undo",
+                "Cofa ostatni zapis albo edycję z tej rozmowy (kolejne wywołania cofają wcześniejsze). Użytkownik musi to potwierdzić.",
+                json!({}),
+                &[],
             ),
         ]
     }
@@ -444,8 +536,11 @@ impl Module for FilesystemModule {
                 if !base.exists() {
                     return Err(format!("Nie ma ścieżki {}.", base.display()));
                 }
+                let pattern = required(args, "pattern")?;
+                let regex = args.get("regex").is_some_and(|v| v == true || v == "true");
+                let needle = Needle::new(pattern, regex)?;
                 self.allow_read(ui, &base).await?;
-                Ok(self.search(&base, required(args, "pattern")?))
+                Ok(self.search(&base, pattern, &needle))
             }
             "fs_write" => self.write(ui, &self.resolve(required(args, "path")?), raw("content")?).await,
             "fs_edit" => {
@@ -456,6 +551,7 @@ impl Module for FilesystemModule {
                 }
                 self.edit(ui, &path, old, raw("new_text")?).await
             }
+            "fs_undo" => self.undo(ui).await,
             other => Err(format!("wtyczka filesystem nie ma narzędzia \"{other}\"")),
         }
     }
@@ -594,6 +690,44 @@ mod tests {
         let plugin = f.home.path().join("plugins/nowa/run").display().to_string();
         f.call("fs_write", json!({"path": plugin, "content": "#!/bin/sh\n"})).await.unwrap();
         assert!(f.ui.asked.last().unwrap().contains("katalog wtyczek"));
+    }
+
+    #[tokio::test]
+    async fn search_understands_regular_expressions() {
+        let mut f = fixture();
+        let found = f.call("fs_search", json!({"pattern": r"fn \w+\(\) -> u\d+", "regex": true})).await.unwrap();
+        assert!(found.contains("lib.rs:1:") && !found.contains("main.rs"), "{found}");
+        let literal = f.call("fs_search", json!({"pattern": r"\w+\("})).await.unwrap();
+        assert!(literal.starts_with("Brak trafień"), "bez regex=true wzorzec jest dosłowny: {literal}");
+        let bad = f.call("fs_search", json!({"pattern": "(", "regex": true})).await.unwrap_err();
+        assert!(bad.contains("wyrażenie regularne"), "{bad}");
+    }
+
+    #[tokio::test]
+    async fn undo_reverts_the_sessions_changes_newest_first_and_never_clobbers_foreign_edits() {
+        let mut f = fixture();
+        f.ui.confirm = true;
+        assert!(f.call("fs_undo", json!({})).await.is_err(), "nic jeszcze nie zmieniono");
+        f.call("fs_edit", json!({"path": "src/lib.rs", "old_text": "42", "new_text": "43"})).await.unwrap();
+        f.call("fs_write", json!({"path": "nowy.txt", "content": "nowy\n"})).await.unwrap();
+
+        // Odmowa zostawia zmianę na stosie.
+        f.ui.confirm = false;
+        assert!(f.call("fs_undo", json!({})).await.is_err());
+        assert!(f.work.path().join("nowy.txt").exists());
+
+        f.ui.confirm = true;
+        f.call("fs_undo", json!({})).await.unwrap();
+        assert!(!f.work.path().join("nowy.txt").exists(), "plik utworzony w rozmowie znika");
+        f.call("fs_undo", json!({})).await.unwrap();
+        assert_eq!(f.file("src/lib.rs"), "pub fn answer() -> u32 {\n    42\n}\n");
+
+        // Ktoś zmienił plik po nas: cofnięcie nie nadpisuje jego pracy.
+        f.call("fs_edit", json!({"path": "README.md", "old_text": "42", "new_text": "43"})).await.unwrap();
+        std::fs::write(f.work.path().join("README.md"), "cudza zmiana\n").unwrap();
+        let refused = f.call("fs_undo", json!({})).await.unwrap_err();
+        assert!(refused.contains("zmienił się"), "{refused}");
+        assert_eq!(f.file("README.md"), "cudza zmiana\n");
     }
 
     #[test]

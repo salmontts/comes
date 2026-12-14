@@ -6,11 +6,15 @@
 //! Wtyczki MCP (`kind = "mcp"`) to serwery narzędzi w standardzie Model Context Protocol.
 //! Wtyczka wyłączona nie istnieje w kontekście modelu i nie zużywa tokenów.
 
+mod dream;
 mod external;
 mod filesystem;
 mod mcp;
 mod memory;
+mod shell;
 mod spacelithium;
+mod toolforge;
+pub mod worktree;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -24,11 +28,14 @@ use crate::engine::Said;
 use crate::session::SessionSink;
 use crate::Engine;
 
+pub use dream::{DreamAudit, DreamModule, DREAM_MARK};
 pub use external::ExternalModule;
 pub use filesystem::FilesystemModule;
 pub use mcp::McpModule;
 pub use memory::{MemoryModule, CONSOLIDATE_MARK, SCOUT_MARK, TIDY_MARK};
+pub use shell::ShellModule;
 pub use spacelithium::SpacelithiumModule;
+pub use toolforge::ToolforgeModule;
 
 /// Wynik narzędzia: tekst dla modelu albo opis błędu (też dla modelu).
 pub type ToolOutcome = Result<String, String>;
@@ -293,10 +300,13 @@ impl Manifest {
 // Rejestr
 
 /// Manifesty wtyczek dostarczanych z programem. Źródłem jest katalog `plugins/` w repozytorium.
-const DEFAULTS: [(&str, &str); 3] = [
+const DEFAULTS: [(&str, &str); 6] = [
+    ("dream", include_str!("../../../../plugins/dream/plugin.toml")),
     ("filesystem", include_str!("../../../../plugins/filesystem/plugin.toml")),
     ("memory", include_str!("../../../../plugins/memory/plugin.toml")),
+    ("shell", include_str!("../../../../plugins/shell/plugin.toml")),
     ("spacelithium", include_str!("../../../../plugins/spacelithium/plugin.toml")),
+    ("toolforge", include_str!("../../../../plugins/toolforge/plugin.toml")),
 ];
 /// Plik z zatwierdzeniami wtyczek zewnętrznych. Model nie może go zapisać narzędziami plików.
 pub const APPROVALS_FILE: &str = ".approved.json";
@@ -346,9 +356,12 @@ pub struct Plugins {
 
 fn builtin(name: &str, config: &toml::Table, env: &Env) -> Option<Box<dyn Module>> {
     match name {
+        "dream" => Some(Box::new(DreamModule)),
         "memory" => Some(Box::new(MemoryModule)),
         "filesystem" => Some(Box::new(FilesystemModule::new(env, config))),
+        "shell" => Some(Box::new(ShellModule::new(env, config))),
         "spacelithium" => Some(Box::new(SpacelithiumModule::new(env))),
+        "toolforge" => Some(Box::new(ToolforgeModule::new(env))),
         _ => None,
     }
 }
@@ -828,13 +841,20 @@ mod tests {
         let mut plugins = Plugins::load(env(home.path()), vec!["models_list".into()]);
         assert_eq!(
             states(&plugins),
-            [("filesystem", PluginState::Enabled), ("memory", PluginState::Enabled), ("spacelithium", PluginState::Enabled)]
-                .map(|(n, s)| (n.to_string(), s))
+            [
+                ("dream", PluginState::Enabled),
+                ("filesystem", PluginState::Enabled),
+                ("memory", PluginState::Enabled),
+                ("shell", PluginState::Enabled),
+                ("spacelithium", PluginState::Enabled),
+                ("toolforge", PluginState::Enabled)
+            ]
+            .map(|(n, s)| (n.to_string(), s))
         );
         let manifest = home.path().join("plugins/memory/plugin.toml");
         assert!(std::fs::read_to_string(&manifest).unwrap().contains("kind = \"builtin\""));
         let tools: Vec<String> = plugins.active().flat_map(|m| m.tools()).map(|t| t.name).collect();
-        for expected in ["memory_search", "memory_timeline", "fs_read", "fs_edit", "graph_export_obsidian"] {
+        for expected in ["memory_search", "memory_timeline", "memory_asof", "memory_dream", "fs_read", "fs_edit", "graph_export_obsidian"] {
             assert!(tools.contains(&expected.to_string()), "{tools:?}");
         }
         assert!(plugins.owner_of("fs_tree").is_some_and(|m| m.name() == "filesystem"));
@@ -843,7 +863,7 @@ mod tests {
         assert!(plugins.set_enabled("memory", false).unwrap().contains("wyłączona"));
         assert!(std::fs::read_to_string(&manifest).unwrap().contains("enabled = false"));
         let reloaded = Plugins::load(env(home.path()), Vec::new());
-        assert_eq!(reloaded.items()[1].state, PluginState::Disabled);
+        assert_eq!(reloaded.items().iter().find(|p| p.name == "memory").unwrap().state, PluginState::Disabled);
         assert!(reloaded.owner_of("memory_search").is_none());
         assert!(reloaded.list().contains("- memory [wbudowana, wyłączona]"));
         assert!(plugins.set_enabled("nie-ma", true).is_err());
@@ -873,7 +893,7 @@ mod tests {
         assert_eq!(broken, ["bez-polecenia", "kopia", "udawana", "zepsuta"], "{}", plugins.list());
         assert!(plugins.list().contains("różni się od nazwy katalogu"));
         assert!(plugins.list().contains("wtyczka zewnętrzna wymaga pola command"));
-        assert_eq!(plugins.active().count(), 3, "wbudowane działają dalej");
+        assert_eq!(plugins.active().count(), DEFAULTS.len(), "wbudowane działają dalej");
         assert!(plugins.owner_of("memory_search").is_some(), "katalog podszywający się pod pamięć jej nie zastępuje");
     }
 
@@ -883,7 +903,7 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let mut engine = Engine::open(home.path()).unwrap();
         let mut plugins = Plugins::load(env(home.path()), Vec::new());
-        assert_eq!(plugins.items().len(), 3);
+        assert_eq!(plugins.items().len(), DEFAULTS.len());
 
         // Wrzucenie katalogu do plugins/ i przeładowanie: wtyczka jest widoczna, ale nie działa bez zgody.
         let dir = external(

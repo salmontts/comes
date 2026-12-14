@@ -5,6 +5,7 @@
 //! działa, CLI otwiera silnik samo i woła te same metody w swoim procesie.
 
 mod chat;
+mod mcp_serve;
 mod text;
 mod tui;
 
@@ -76,6 +77,33 @@ enum Command {
         #[arg(long, default_value = "project")]
         space: Space,
     },
+    /// Oś czasu i wehikuł pamięci (bitemporal as-of oraz diff między dwiema chwilami).
+    Timeline {
+        /// Ile dni wstecz pokazać (gdy brak --as-of i --diff; 0 = dzisiaj).
+        #[arg(long, default_value_t = 7)]
+        days: i64,
+        /// Numer rozmowy, której pełny zapis pokazać.
+        #[arg(long)]
+        session: Option<i64>,
+        /// Odtwarza stan wiedzy obowiązujący w podanej chwili (np. 2026-11-15, -7d, wczoraj).
+        #[arg(long, allow_hyphen_values = true)]
+        as_of: Option<String>,
+        /// Początek przedziału do porównania zmian w grafie (diff), np. 2026-11-01 albo -14d.
+        #[arg(long, allow_hyphen_values = true)]
+        diff: Option<String>,
+        /// Koniec przedziału diff (domyślnie teraz).
+        #[arg(long, allow_hyphen_values = true)]
+        to: Option<String>,
+        /// Opcjonalny filtr po nazwie węzła lub projektu (dla --as-of i --diff).
+        #[arg(long)]
+        target: Option<String>,
+    },
+    /// Uruchamia cykl snu (konsolidację pamięci grafowej: audyt sprzeczności, wglądy Insight i poranny Digest).
+    Dream {
+        /// Tylko raport z audytu i syntezy, bez zapisywania węzłów Insight i Digest do grafu.
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Przekazuje zadanie ze zdestylowanym kontekstem z grafu do innego narzędzia.
     Handoff {
         /// Nazwa celu z sekcji [handoff.<nazwa>] albo "stdout".
@@ -120,13 +148,18 @@ enum Command {
         #[arg(long, default_value_t = 200)]
         runs: usize,
     },
-    /// Piaskownica: maszyna wirtualna UTM do uruchamiania niezaufanego kodu.
-    Sandbox {
-        #[command(subcommand)]
-        action: SandboxAction,
+    /// Uruchamia rdzeń jako demona: nakładki łączą się przez gniazdo Unix, a --web wystawia lokalny panel WWW.
+    Serve {
+        /// Wystawia lokalny panel WWW (żywy graf 2D/3D + audyt outbound.log) na 127.0.0.1.
+        #[arg(long)]
+        web: bool,
+        /// Port lokalnego panelu WWW (używane z --web).
+        #[arg(long, default_value_t = comes_ipc::DEFAULT_WEB_PORT)]
+        port: u16,
     },
-    /// Uruchamia rdzeń jako demona: nakładki łączą się przez gniazdo Unix.
-    Serve,
+    /// Serwer MCP (stdio): Claude Code, Gemini CLI czy Cursor dostają narzędzia pamięci COMES.
+    /// Przykład: `claude mcp add comes -- comes mcp-serve`.
+    McpServe,
     /// Pokazuje stan rdzenia i to, czy działa demon.
     Status,
     /// Wypisuje nakładki podłączone do demona.
@@ -145,21 +178,6 @@ enum Command {
     Models,
     /// Wypisuje ścieżkę katalogu danych.
     Path,
-}
-
-#[derive(Subcommand)]
-enum SandboxAction {
-    /// Pokazuje maszyny w UTM i stan skonfigurowanej piaskownicy.
-    Status,
-    /// Uruchamia maszynę w trybie jednorazowym i czeka na agenta gościa.
-    Start,
-    /// Zatrzymuje maszynę. Zmiany z sesji przepadają.
-    Stop,
-    /// Wykonuje polecenie w maszynie, np. comes sandbox exec -- uname -a
-    Exec {
-        #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
-        command: Vec<String>,
-    },
 }
 
 /// Rdzeń widziany przez CLI: demon za gniazdem albo silnik we własnym procesie.
@@ -219,10 +237,16 @@ fn main() -> Result<()> {
             println!("{}", home.display());
             return Ok(());
         }
-        Command::Serve => return serve(&home),
+        Command::Serve { web, port } => return serve(&home, web, port),
         _ => {}
     }
     let mut core = Core::open(&home)?;
+    if matches!(command, Command::McpServe) {
+        if matches!(core, Core::InProcess(..)) {
+            eprintln!("comes mcp-serve: graf otwarty w tym procesie (uruchom `comes serve`, żeby dzielić go z innymi nakładkami)");
+        }
+        return mcp_serve::run(&mut |method: &str, params: Value| core.call(method, params));
+    }
     let init = matches!(command, Command::Init { .. });
 
     match command {
@@ -278,7 +302,21 @@ fn main() -> Result<()> {
                 println!("[{}] {} ({}){props}", s(node, "space"), s(node, "name"), s(node, "kind"));
             }
             for edge in list(&graph, "edges") {
-                println!("{} -[{} {:.2}]-> {}", s(edge, "from"), s(edge, "relation"), edge["weight"].as_f64().unwrap_or(0.0), s(edge, "to"));
+                let sup = if edge["active"] == false {
+                    match edge["superseded_by"].as_str().filter(|s| !s.is_empty()) {
+                        Some(by) => format!("  [zastąpione przez {by}]"),
+                        None => "  [zastąpione]".to_string(),
+                    }
+                } else {
+                    String::new()
+                };
+                println!(
+                    "{} -[{} {:.2}]-> {}{sup}",
+                    s(edge, "from"),
+                    s(edge, "relation"),
+                    edge["weight"].as_f64().unwrap_or(0.0),
+                    s(edge, "to")
+                );
             }
             println!("Węzły: {}, krawędzie: {}", list(&graph, "nodes").len(), list(&graph, "edges").len());
         }
@@ -289,6 +327,36 @@ fn main() -> Result<()> {
             } else {
                 bail!("w przestrzeni {space} nie ma węzła {name}");
             }
+        }
+        Command::Timeline { days, session, as_of, diff, to, target } => {
+            let result = if as_of.is_some() || diff.is_some() {
+                core.call("memory.tool", json!({
+                    "tool": "memory_asof",
+                    "arguments": { "at": as_of, "from": diff, "to": to, "target": target },
+                }))?
+            } else {
+                core.call("memory.tool", json!({
+                    "tool": "memory_timeline",
+                    "arguments": { "days": days, "session": session },
+                }))?
+            };
+            if result["ok"].as_bool().unwrap_or(false) {
+                println!("{}", s(&result, "text"));
+            } else {
+                bail!("{}", s(&result, "text"));
+            }
+        }
+        Command::Dream { dry_run } => {
+            return match core {
+                Core::InProcess(mut engine, runtime) => {
+                    let report = runtime
+                        .block_on(comes_core::DreamModule::run_dream(&mut engine, !dry_run, None))
+                        .map_err(|e| anyhow::anyhow!("{e}"))?;
+                    println!("{report}");
+                    Ok(())
+                }
+                Core::Daemon(_) => bail!("comes dream konsoliduje graf we własnym procesie; zatrzymaj `comes serve` albo użyj `/dream` w rozmowie"),
+            };
         }
         Command::Handoff { to, task, dry_run } => {
             print_handoff(&core.call("handoff.send", json!({ "to": to, "task": task, "dry_run": dry_run }))?);
@@ -317,36 +385,6 @@ fn main() -> Result<()> {
             };
         }
         Command::Bench { runs } => bench(&mut core, runs)?,
-        Command::Sandbox { action } => match action {
-            SandboxAction::Status => {
-                let status = core.call("sandbox.status", json!({}))?;
-                if let Some(problem) = status["problem"].as_str() {
-                    bail!("{problem}");
-                }
-                for machine in list(&status, "machines") {
-                    println!("{}  {}  {}", s(machine, "uuid"), s(machine, "state"), s(machine, "name"));
-                }
-                match status["vm"].as_str() {
-                    Some(vm) => println!("Piaskownica: \"{vm}\", {}", s(&status, "state")),
-                    None => println!("Piaskownica: nieskonfigurowana. Wpisz nazwę maszyny w sandbox.vm w config.toml."),
-                }
-            }
-            SandboxAction::Start | SandboxAction::Stop => {
-                let method = if matches!(action, SandboxAction::Start) { "sandbox.start" } else { "sandbox.stop" };
-                let result = core.call(method, json!({}))?;
-                println!("Piaskownica \"{}\": {}", s(&result, "vm"), s(&result, "state"));
-            }
-            SandboxAction::Exec { command } => {
-                let out = core.call("sandbox.exec", json!({ "command": command }))?;
-                print!("{}", s(&out, "stdout"));
-                eprint!("{}", s(&out, "stderr"));
-                let status = out["status"].as_i64().unwrap_or(-1);
-                if status != 0 {
-                    // Kod wyjścia polecenia z gościa staje się kodem wyjścia CLI.
-                    std::process::exit(status.clamp(1, 255) as i32);
-                }
-            }
-        },
         Command::Status => {
             let status = core.call("core.status", json!({}))?;
             let mode = match &core {
@@ -385,7 +423,7 @@ fn main() -> Result<()> {
                 println!("{}: {} [{place}]{default}", s(model, "alias"), s(model, "model"));
             }
         }
-        Command::Path | Command::Serve => unreachable!("obsłużone wcześniej"),
+        Command::Path | Command::Serve { .. } | Command::McpServe => unreachable!("obsłużone wcześniej"),
     }
     Ok(())
 }
@@ -419,10 +457,11 @@ async fn doctor(engine: &Engine, only: Option<&str>) -> Result<bool> {
     Ok(failed)
 }
 
-fn serve(home: &Path) -> Result<()> {
+fn serve(home: &Path, web: bool, port: u16) -> Result<()> {
     let engine = Engine::open(home)
         .with_context(|| format!("nie udało się otworzyć katalogu danych {}", home.display()))?;
     let socket = socket_path(home);
+    let web_addr = web.then(|| std::net::SocketAddr::from(([127, 0, 0, 1], port)));
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     let local = tokio::task::LocalSet::new();
     local.block_on(&runtime, async {
@@ -433,8 +472,14 @@ fn serve(home: &Path) -> Result<()> {
                 _ = terminate.recv() => {}
             }
         };
-        let ready = || eprintln!("COMES słucha na {} (Ctrl+C kończy)", socket.display());
-        comes_ipc::serve(engine, &socket, ready, shutdown).await?;
+        let ready = |bound_web: Option<std::net::SocketAddr>| {
+            if let Some(addr) = bound_web {
+                eprintln!("COMES słucha na {} · panel WWW: http://{addr} (Ctrl+C kończy)", socket.display());
+            } else {
+                eprintln!("COMES słucha na {} (Ctrl+C kończy)", socket.display());
+            }
+        };
+        comes_ipc::serve_with_web(engine, &socket, web_addr, ready, shutdown).await?;
         anyhow::Ok(())
     })?;
     eprintln!("COMES zatrzymany, gniazdo usunięte");
@@ -576,4 +621,27 @@ fn bench(core: &mut Core, runs: usize) -> Result<()> {
     let verdict = if p95 < BUDGET_MS { "w budżecie" } else { "PONAD budżet" };
     println!("p95: {p95:.3} ms, {verdict} ({BUDGET_MS} ms, ADR-002)");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_parses_timeline_and_dream_subcommands() {
+        let as_of = Cli::try_parse_from(["comes", "timeline", "--as-of", "-7d", "--target", "COMES"]).unwrap();
+        assert!(matches!(
+            as_of.command,
+            Some(Command::Timeline { as_of: Some(ref at), target: Some(ref t), .. }) if at == "-7d" && t == "COMES"
+        ));
+
+        let diff = Cli::try_parse_from(["comes", "timeline", "--diff", "2026-11-01", "--to", "teraz"]).unwrap();
+        assert!(matches!(
+            diff.command,
+            Some(Command::Timeline { diff: Some(ref d), to: Some(ref t), .. }) if d == "2026-11-01" && t == "teraz"
+        ));
+
+        let dream = Cli::try_parse_from(["comes", "dream", "--dry-run"]).unwrap();
+        assert!(matches!(dream.command, Some(Command::Dream { dry_run: true })));
+    }
 }

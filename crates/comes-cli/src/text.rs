@@ -231,16 +231,220 @@ fn marker_width(body: &str) -> usize {
     }
 }
 
-/// Odpowiedź modelu z podstawowym Markdownem, połamana na linie o szerokości `width`.
+/// Wyrównanie kolumny w tabeli Markdown.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Align {
+    Left,
+    Center,
+    Right,
+}
+
+/// Dzieli wiersz tabeli Markdown na surowe teksty komórek (odrzuca skrajne `|`, obsługuje `\|`).
+fn split_table_cells(line: &str) -> Vec<String> {
+    let trimmed = line.trim();
+    let inner = trimmed.strip_prefix('|').unwrap_or(trimmed);
+    let inner = if inner.ends_with('|') && !inner.ends_with("\\|") {
+        &inner[..inner.len() - 1]
+    } else {
+        inner
+    };
+    let mut cells = Vec::new();
+    let mut current = String::new();
+    let mut chars = inner.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\\' && chars.peek() == Some(&'|') {
+            current.push('|');
+            chars.next();
+        } else if c == '|' {
+            cells.push(current.trim().to_string());
+            current.clear();
+        } else {
+            current.push(c);
+        }
+    }
+    cells.push(current.trim().to_string());
+    cells
+}
+
+/// Sprawdza, czy linia jest wierszem separatora tabeli GFM (np. `| :--- | :---: | ---: |`).
+fn parse_table_delimiter(line: &str) -> Option<Vec<Align>> {
+    let trimmed = line.trim();
+    if !trimmed.contains('|') || !trimmed.contains('-') {
+        return None;
+    }
+    let parts = split_table_cells(trimmed);
+    if parts.is_empty() {
+        return None;
+    }
+    let mut aligns = Vec::with_capacity(parts.len());
+    for part in parts {
+        let p = part.trim();
+        if p.is_empty() {
+            return None;
+        }
+        let left = p.starts_with(':');
+        let right = p.ends_with(':');
+        let core = p.trim_start_matches(':').trim_end_matches(':');
+        if core.len() < 3 || !core.chars().all(|c| c == '-') {
+            return None;
+        }
+        let align = match (left, right) {
+            (true, true) => Align::Center,
+            (false, true) => Align::Right,
+            _ => Align::Left,
+        };
+        aligns.push(align);
+    }
+    Some(aligns)
+}
+
+/// Rysuje tabelę Markdown (z ramkami Unicode, wyrównaniem kolumn, stylami inline i zawijaniem w wąskim oknie).
+fn render_table(header_line: &str, aligns: &[Align], body_lines: &[&str], max_width: usize) -> Vec<Row> {
+    let cols = aligns.len().max(1);
+    let border_style = Style::new().add_modifier(Modifier::DIM);
+    let head_base = Style::new().add_modifier(Modifier::BOLD);
+
+    let parse_row = |raw: &str, base: Style| -> Vec<Row> {
+        let mut parsed: Vec<Row> = split_table_cells(raw).into_iter().map(|c| inline(&c, base)).collect();
+        parsed.truncate(cols);
+        while parsed.len() < cols {
+            parsed.push(Row::new());
+        }
+        parsed
+    };
+
+    let header_cells = parse_row(header_line, head_base);
+    let body_rows: Vec<Vec<Row>> = body_lines.iter().map(|l| parse_row(l, Style::new())).collect();
+
+    // Naturalna szerokość każdej kolumny (co najmniej 3 kolumny terminala).
+    let mut col_widths = vec![3usize; cols];
+    for row in std::iter::once(&header_cells).chain(body_rows.iter()) {
+        for (i, cell) in row.iter().enumerate() {
+            col_widths[i] = col_widths[i].max(row_width(cell));
+        }
+    }
+
+    // Ramki i odstępy zajmują: 1 (lewa) + cols * 2 (spacje wokół treści) + (cols - 1) (separatory) + 1 (prawa) = 3 * cols + 1.
+    let chrome = 3 * cols + 1;
+    let available = max_width.saturating_sub(chrome).max(cols * 3);
+    while col_widths.iter().sum::<usize>() > available {
+        // Zwężamy najszerszą kolumnę o 1, aż tabela zmieści się w oknie terminala (minimum 3 na kolumnę).
+        let Some((widest_idx, &w)) = col_widths.iter().enumerate().max_by_key(|(_, &w)| w) else {
+            break;
+        };
+        if w <= 3 {
+            break;
+        }
+        col_widths[widest_idx] -= 1;
+    }
+
+    let hrule = |left: &str, mid: &str, right: &str| -> Row {
+        let mut s = String::from(left);
+        for (i, &w) in col_widths.iter().enumerate() {
+            if i > 0 {
+                s.push_str(mid);
+            }
+            s.push_str(&"─".repeat(w + 2));
+        }
+        s.push_str(right);
+        cells(&s, border_style)
+    };
+
+    let pad_cell = |content: &Row, target: usize, align: Align| -> Row {
+        let w = row_width(content);
+        let pad = target.saturating_sub(w);
+        let (left_pad, right_pad) = match align {
+            Align::Left => (0, pad),
+            Align::Right => (pad, 0),
+            Align::Center => (pad / 2, pad - pad / 2),
+        };
+        let mut out = spaces(left_pad);
+        out.extend(content.iter().cloned());
+        out.extend(spaces(right_pad));
+        out
+    };
+
+    let render_logical_row = |logical: &[Row]| -> Vec<Row> {
+        let wrapped_cols: Vec<Vec<Row>> = logical
+            .iter()
+            .enumerate()
+            .map(|(i, cell)| {
+                let w = col_widths[i];
+                if cell.is_empty() {
+                    vec![Row::new()]
+                } else if w >= 8 {
+                    wrap_cells(cell, w, 0)
+                } else {
+                    hard_wrap(cell, w.max(1), 0)
+                }
+            })
+            .collect();
+        let height = wrapped_cols.iter().map(Vec::len).max().unwrap_or(1);
+        let mut visual_rows = Vec::with_capacity(height);
+        for line_idx in 0..height {
+            let mut row = cells("│", border_style);
+            for (col_idx, col_lines) in wrapped_cols.iter().enumerate() {
+                row.extend(spaces(1));
+                let empty = Row::new();
+                let piece = col_lines.get(line_idx).unwrap_or(&empty);
+                let align = aligns.get(col_idx).copied().unwrap_or(Align::Left);
+                row.extend(pad_cell(piece, col_widths[col_idx], align));
+                row.extend(spaces(1));
+                row.extend(cells("│", border_style));
+            }
+            visual_rows.push(row);
+        }
+        visual_rows
+    };
+
+    let mut out = Vec::new();
+    out.push(hrule("┌", "┬", "┐"));
+    out.extend(render_logical_row(&header_cells));
+    out.push(hrule("├", "┼", "┤"));
+    for body_row in &body_rows {
+        out.extend(render_logical_row(body_row));
+    }
+    out.push(hrule("└", "┴", "┘"));
+    out
+}
+
+/// Odpowiedź modelu z podstawowym Markdownem (w tym tabelami GFM), połamana na linie o szerokości `width`.
 /// `prefix` (np. znacznik autora) trafia na początek pierwszej linii.
 pub fn markdown(text: &str, width: usize, prefix: Row) -> Vec<Line<'static>> {
     let mut rows: Vec<Row> = Vec::new();
     let mut prefix = Some(prefix).filter(|p| !p.is_empty());
     let mut in_code = false;
-    for raw in text.split('\n') {
+    let raw_lines: Vec<&str> = text.split('\n').collect();
+    let mut idx = 0;
+    while idx < raw_lines.len() {
+        let raw = raw_lines[idx];
         let trimmed = raw.trim_start();
         let lead = raw.len() - trimmed.len();
         let fence = trimmed.starts_with("```");
+
+        // Tabela Markdown: wiersz z `|`, a bezpośrednio pod nim poprawny separator kolumn `| --- | --- |`.
+        if !in_code && !fence && trimmed.contains('|') {
+            if let Some(aligns) = raw_lines.get(idx + 1).and_then(|next| parse_table_delimiter(next)) {
+                let header_cols = split_table_cells(trimmed).len();
+                if header_cols == aligns.len() {
+                    if let Some(prefix) = prefix.take() {
+                        rows.push(prefix);
+                    }
+                    let mut end = idx + 2;
+                    while let Some(&candidate) = raw_lines.get(end) {
+                        let c_trim = candidate.trim();
+                        if c_trim.is_empty() || c_trim.starts_with("```") || !c_trim.contains('|') {
+                            break;
+                        }
+                        end += 1;
+                    }
+                    rows.extend(render_table(trimmed, &aligns, &raw_lines[idx + 2..end], width));
+                    idx = end;
+                    continue;
+                }
+            }
+        }
+
         let hashes = trimmed.chars().take_while(|c| *c == '#').count();
         let header = !in_code && (1..=6).contains(&hashes) && trimmed[hashes..].starts_with(' ');
         let rule = !in_code && trimmed.len() >= 3 && ["-", "*", "_"].iter().any(|c| trimmed.chars().all(|x| c.starts_with(x)));
@@ -252,6 +456,7 @@ pub fn markdown(text: &str, width: usize, prefix: Row) -> Vec<Line<'static>> {
         }
         if fence {
             in_code = !in_code;
+            idx += 1;
             continue;
         }
         if in_code {
@@ -277,6 +482,7 @@ pub fn markdown(text: &str, width: usize, prefix: Row) -> Vec<Line<'static>> {
             line.extend(inline(&body, base));
             rows.extend(wrap_cells(&line, width, hanging));
         }
+        idx += 1;
     }
     if let Some(prefix) = prefix {
         rows.push(prefix);
@@ -577,6 +783,33 @@ mod tests {
         // Przed nagłówkiem i blokiem kodu znacznik dostaje własną linię.
         assert_eq!(texts(&markdown("# Tytuł\ntekst", 24, tag.clone())), ["[borys] ", "Tytuł", "tekst"]);
         assert_eq!(texts(&markdown("", 24, tag)), ["[borys]"]);
+    }
+
+    #[test]
+    fn markdown_renders_gfm_tables_with_alignment_inline_styles_and_wrapping() {
+        let md = "| Projekt | Pamięć | Tokeny |\n| :--- | :---: | ---: |\n| **COMES** | `SQLite` | 420 |\n| Hermes | plik | 4100 |";
+        let tag = cells("[claude] ", Style::new().fg(Color::Cyan));
+        let lines = markdown(md, 60, tag);
+        let out = texts(&lines);
+        assert_eq!(
+            out,
+            [
+                "[claude] ",
+                "┌─────────┬────────┬────────┐",
+                "│ Projekt │ Pamięć │ Tokeny │",
+                "├─────────┼────────┼────────┤",
+                "│ COMES   │ SQLite │    420 │",
+                "│ Hermes  │  plik  │   4100 │",
+                "└─────────┴────────┴────────┘",
+            ]
+        );
+
+        // W wąskim oknie komórki zawijają się w pionie, a tabela nie rozrywa pionowych ramek.
+        let narrow = texts(&markdown("| Kolumna | Opis |\n| --- | --- |\n| COMES | pamięć grafowa w lokalnym SQLite |", 28, Row::new()));
+        for row in &narrow {
+            assert!(width(row) <= 28, "wiersz za szeroki ({} > 28): {row}", width(row));
+        }
+        assert!(narrow.len() >= 6, "długa komórka zawinęła się na kilka linii:\n{}", narrow.join("\n"));
     }
 
     #[test]

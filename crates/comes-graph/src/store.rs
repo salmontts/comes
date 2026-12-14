@@ -1,4 +1,6 @@
-use crate::model::{Edge, Node, NodeId, Space};
+use std::collections::HashSet;
+
+use crate::model::{Edge, GraphDiff, GraphSnapshot, Node, NodeId, Space};
 
 #[derive(Debug, thiserror::Error)]
 pub enum GraphError {
@@ -22,6 +24,22 @@ pub trait GraphStore {
 
     /// Tworzy krawędź albo aktualizuje wagę istniejącej.
     fn upsert_edge(&mut self, from: NodeId, relation: &str, to: NodeId, weight: f32) -> Result<()>;
+
+    /// Zapisuje nowy fakt `(from, relation, new_to)` i oznacza wcześniejszy `(from, relation, old_to)`
+    /// jako zastąpiony (`superseded_at`, `superseded_by`), zachowując go w historii grafu.
+    /// Zwraca `true`, jeśli poprzedni fakt istniał i był dotychczas aktywny.
+    fn supersede_edge(&mut self, from: NodeId, relation: &str, old_to: NodeId, new_to: NodeId, weight: f32) -> Result<bool> {
+        self.upsert_edge(from, relation, new_to, weight)?;
+        let _ = old_to;
+        Ok(false)
+    }
+
+    /// Ustawia znacznik zastąpienia istniejącej krawędzi wprost (np. przy scalaniu węzłów,
+    /// żeby przeniesiony fakt historyczny nie ożył). Brak krawędzi to nie błąd.
+    fn mark_superseded(&mut self, from: NodeId, relation: &str, to: NodeId, at: i64, by: Option<NodeId>) -> Result<()> {
+        let _ = (from, relation, to, at, by);
+        Ok(())
+    }
 
     fn node(&self, id: NodeId) -> Result<Option<Node>>;
 
@@ -54,6 +72,54 @@ pub trait GraphStore {
             return Ok(Vec::new());
         }
         Ok(score_names(self.nodes(None)?.iter(), &terms))
+    }
+
+    /// Rekonstruuje stan wiedzy w chwili `ts` (sekundy od epoki Unix).
+    /// Węzeł jest widoczny, gdy `created_at <= ts`; krawędź, gdy `created_at <= ts`
+    /// oraz `(superseded_at == 0 || superseded_at > ts)` i oba jej końce istnieją w `ts`.
+    fn snapshot_at(&self, ts: i64) -> Result<GraphSnapshot> {
+        let nodes: Vec<Node> = self.nodes(None)?.into_iter().filter(|n| n.created_at <= ts).collect();
+        let visible_ids: HashSet<NodeId> = nodes.iter().map(|n| n.id).collect();
+        let edges: Vec<Edge> = self
+            .edges()?
+            .into_iter()
+            .filter(|e| e.is_active_at(ts) && visible_ids.contains(&e.from) && visible_ids.contains(&e.to))
+            .collect();
+        Ok(GraphSnapshot { at: ts, nodes, edges })
+    }
+
+    /// Porównuje stan wiedzy między dwiema chwilami `from_ts` i `to_ts` (jeśli podano odwrotnie,
+    /// granice są porządkowane rosnąco).
+    fn diff_between(&self, from_ts: i64, to_ts: i64) -> Result<GraphDiff> {
+        let (start, end) = if from_ts <= to_ts { (from_ts, to_ts) } else { (to_ts, from_ts) };
+        let nodes: Vec<Node> = self
+            .nodes(None)?
+            .into_iter()
+            .filter(|n| n.created_at > start && n.created_at <= end)
+            .collect();
+        let visible_at_end: HashSet<NodeId> = self
+            .nodes(None)?
+            .into_iter()
+            .filter(|n| n.created_at <= end)
+            .map(|n| n.id)
+            .collect();
+        let all_edges = self.edges()?;
+        let added_edges: Vec<Edge> = all_edges
+            .iter()
+            .filter(|e| {
+                e.created_at > start
+                    && e.created_at <= end
+                    && (e.superseded_at == 0 || e.superseded_at > end)
+                    && visible_at_end.contains(&e.from)
+                    && visible_at_end.contains(&e.to)
+            })
+            .cloned()
+            .collect();
+        let superseded_edges: Vec<Edge> = all_edges
+            .into_iter()
+            .filter(|e| e.created_at <= end && e.superseded_at > start && e.superseded_at <= end)
+            .collect();
+        Ok(GraphDiff { from_ts: start, to_ts: end, added_nodes: nodes, added_edges, superseded_edges })
     }
 }
 

@@ -1,19 +1,29 @@
-//! Demon rdzenia: przyjmuje nakładki na gnieździe Unix.
+//! Demon rdzenia: przyjmuje nakładki na gnieździe Unix oraz opcjonalnie wystawia
+//! lokalny panel WWW (żywy graf pamięci 2D/3D i audytor `outbound.log`).
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::future::Future;
+use std::net::SocketAddr;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-use comes_core::Engine;
+use comes_core::{Engine, Space};
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::net::{UnixListener, UnixStream};
+use tokio::net::{TcpListener, TcpStream, UnixListener, UnixStream};
 use tokio::sync::Mutex;
 
 use crate::{api, response, RpcError, INVALID_REQUEST, MAX_MESSAGE_BYTES, NOT_REGISTERED, PARSE_ERROR};
+
+/// Domyślny port lokalnego panelu WWW (`comes serve --web`).
+pub const DEFAULT_WEB_PORT: u16 = 7780;
+const DASHBOARD_HTML: &str = include_str!("dashboard.html");
+/// Największy rozmiar nagłówków żądania HTTP przyjmowany przez lokalny panel.
+const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
+/// Ile ostatnich wpisów z `outbound.log` zwraca `/api/state`.
+const OUTBOUND_TAIL_LIMIT: usize = 100;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ServeError {
@@ -24,6 +34,12 @@ pub enum ServeError {
     #[error("błąd gniazda {path}: {source}")]
     Io {
         path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("nie udało się uruchomić panelu WWW na {addr}: {source}")]
+    WebBind {
+        addr: SocketAddr,
         #[source]
         source: std::io::Error,
     },
@@ -192,6 +208,271 @@ fn bind(path: &Path) -> Result<UnixListener, ServeError> {
     Ok(listener)
 }
 
+/// Składa migawkę stanu rdzenia dla lokalnego panelu WWW (`GET /api/state`):
+/// żywy graf (z historią `supersedes`), podłączone nakładki, sesje oraz audyt `outbound.log`.
+async fn build_web_state(shared: &Shared) -> Value {
+    let surfaces = shared.registry.borrow().list()["surfaces"].clone();
+    let engine = shared.engine.lock().await;
+    let config = engine.config();
+    let default_model = config.default_model.clone();
+    let memory_model = config.memory_model().to_string();
+
+    let models: Vec<Value> = config
+        .models
+        .iter()
+        .map(|(alias, m)| {
+            json!({
+                "alias": alias,
+                "model": m.model,
+                "cloud": m.provider.is_cloud(),
+                "default": *alias == default_model,
+                "memory": *alias == memory_model,
+            })
+        })
+        .collect();
+
+    let nodes = engine.graph().nodes(None).unwrap_or_default();
+    let edges = engine.graph().edges().unwrap_or_default();
+    let user_project_nodes = nodes.iter().filter(|n| n.space != Space::System).count();
+    let active_edges = edges.iter().filter(|e| e.is_active()).count();
+    let superseded_edges = edges.len().saturating_sub(active_edges);
+    let latest_update = nodes
+        .iter()
+        .map(|n| n.updated_at)
+        .chain(edges.iter().map(|e| e.updated_at))
+        .max()
+        .unwrap_or(0);
+
+    let graph_nodes: Vec<Value> = nodes
+        .iter()
+        .map(|n| {
+            json!({
+                "id": n.id,
+                "name": n.name,
+                "kind": n.kind,
+                "space": n.space.as_str(),
+                "props": n.props,
+                "created_at": n.created_at,
+                "updated_at": n.updated_at,
+            })
+        })
+        .collect();
+    let graph_edges: Vec<Value> = edges
+        .iter()
+        .map(|e| {
+            json!({
+                "source": e.from,
+                "target": e.to,
+                "relation": e.relation,
+                "weight": e.weight,
+                "created_at": e.created_at,
+                "updated_at": e.updated_at,
+                "superseded_at": e.superseded_at,
+                "superseded_by": e.superseded_by,
+                "active": e.is_active(),
+            })
+        })
+        .collect();
+
+    let sessions: Vec<Value> = engine
+        .sessions()
+        .list(25)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|s| {
+            json!({
+                "id": s.id,
+                "updated_at": s.updated_at,
+                "messages": s.messages,
+                "summary": s.summary,
+            })
+        })
+        .collect();
+
+    let outbound = read_outbound_log(engine.home());
+    let home_str = engine.home().map(|p| p.display().to_string()).unwrap_or_default();
+    drop(engine);
+
+    json!({
+        "status": {
+            "version": env!("CARGO_PKG_VERSION"),
+            "home": home_str,
+            "default_model": default_model,
+            "memory_model": memory_model,
+            "nodes": nodes.len(),
+            "user_project_nodes": user_project_nodes,
+            "active_edges": active_edges,
+            "superseded_edges": superseded_edges,
+            "latest_update": latest_update,
+        },
+        "surfaces": surfaces,
+        "models": models,
+        "graph": {
+            "nodes": graph_nodes,
+            "edges": graph_edges,
+        },
+        "sessions": sessions,
+        "outbound": outbound,
+    })
+}
+
+/// Parsuje dziennik `outbound.log` (ADR-001): zlicza statystyki prywatności (w tym Privacy Veil) i zwraca ostatnie wpisy od najnowszego.
+fn read_outbound_log(home: Option<&Path>) -> Value {
+    let empty_stats = || json!({ "stats": { "total": 0, "local": 0, "cloud": 0, "cloud_bytes": 0, "veiled_calls": 0, "veiled_items": 0 }, "entries": [] });
+    let Some(path) = home.map(|h| h.join("outbound.log")) else {
+        return empty_stats();
+    };
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return empty_stats();
+    };
+
+    let (mut total, mut local, mut cloud, mut cloud_bytes, mut veiled_calls, mut veiled_items) =
+        (0usize, 0usize, 0usize, 0usize, 0usize, 0u64);
+    let mut all_entries: Vec<(usize, usize, Value)> = Vec::new();
+    for (idx, line) in text.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+        total += 1;
+        let query_str = val.get("query").and_then(Value::as_str).unwrap_or_default();
+        let ctx_str = val.get("context").and_then(Value::as_str).unwrap_or_default();
+        let payload_bytes = query_str.len() + ctx_str.len();
+        let is_cloud = val.get("cloud").and_then(Value::as_bool).unwrap_or(false)
+            || val.get("handoff").is_some_and(|h| h.as_str() != Some("stdout"));
+        if is_cloud {
+            cloud += 1;
+            cloud_bytes += payload_bytes;
+        } else {
+            local += 1;
+        }
+        let veil_total = val.get("veil").and_then(|vl| vl.get("total")).and_then(Value::as_u64).unwrap_or(0);
+        if veil_total > 0 {
+            veiled_calls += 1;
+            veiled_items += veil_total;
+        }
+        all_entries.push((idx + 1, payload_bytes, val));
+    }
+
+    let entries: Vec<Value> = all_entries
+        .into_iter()
+        .rev()
+        .take(OUTBOUND_TAIL_LIMIT)
+        .map(|(seq, bytes, v)| {
+            let purpose = v
+                .get("purpose")
+                .and_then(Value::as_str)
+                .map(String::from)
+                .unwrap_or_else(|| {
+                    if v.get("handoff").is_some() {
+                        "handoff".into()
+                    } else if v.get("system1").is_some() {
+                        "system1".into()
+                    } else {
+                        "chat".into()
+                    }
+                });
+            let is_cloud = v.get("cloud").and_then(Value::as_bool).unwrap_or(false)
+                || v.get("handoff").is_some_and(|h| h.as_str() != Some("stdout"));
+            json!({
+                "seq": seq,
+                "ts": v.get("ts").and_then(Value::as_i64).unwrap_or(0),
+                "cloud": is_cloud,
+                "purpose": purpose,
+                "alias": v.get("alias").and_then(Value::as_str),
+                "model": v.get("model").and_then(Value::as_str),
+                "target": v.get("handoff").or_else(|| v.get("system1")).and_then(Value::as_str),
+                "bytes": bytes,
+                "query": v.get("query").and_then(Value::as_str).unwrap_or_default(),
+                "context": v.get("context").and_then(Value::as_str).unwrap_or_default(),
+                "veil": v.get("veil").cloned().unwrap_or(Value::Null),
+            })
+        })
+        .collect();
+
+    json!({
+        "stats": {
+            "total": total,
+            "local": local,
+            "cloud": cloud,
+            "cloud_bytes": cloud_bytes,
+            "veiled_calls": veiled_calls,
+            "veiled_items": veiled_items,
+        },
+        "entries": entries,
+    })
+}
+
+async fn write_http_response(write: &mut tokio::net::tcp::OwnedWriteHalf, status: &str, content_type: &str, body: &[u8]) {
+    let headers = format!(
+        "HTTP/1.1 {status}\r\n\
+         Content-Type: {content_type}\r\n\
+         Content-Length: {}\r\n\
+         Cache-Control: no-store\r\n\
+         X-Content-Type-Options: nosniff\r\n\
+         Content-Security-Policy: default-src 'self' 'unsafe-inline'; connect-src 'self'\r\n\
+         Connection: close\r\n\r\n",
+        body.len()
+    );
+    let _ = write.write_all(headers.as_bytes()).await;
+    let _ = write.write_all(body).await;
+}
+
+async fn web_connection(shared: Rc<Shared>, stream: TcpStream) {
+    let (read, mut write) = stream.into_split();
+    let mut reader = BufReader::new(read);
+    let mut buf = Vec::new();
+    let read_headers = async {
+        loop {
+            let mut line = Vec::new();
+            let n = (&mut reader).take(MAX_HTTP_HEADER_BYTES as u64 + 1).read_until(b'\n', &mut line).await.ok()?;
+            if n == 0 {
+                return None;
+            }
+            buf.extend_from_slice(&line);
+            if buf.len() > MAX_HTTP_HEADER_BYTES {
+                return None;
+            }
+            if line == b"\r\n" || line == b"\n" {
+                break;
+            }
+        }
+        Some(())
+    };
+    if tokio::time::timeout(std::time::Duration::from_secs(5), read_headers).await.ok().flatten().is_none() {
+        return;
+    }
+    let header_text = String::from_utf8_lossy(&buf);
+    let first_line = header_text.lines().next().unwrap_or_default();
+    let mut parts = first_line.split_whitespace();
+    let method = parts.next().unwrap_or_default();
+    let raw_path = parts.next().unwrap_or_default();
+    let path = raw_path.split('?').next().unwrap_or(raw_path);
+
+    if method != "GET" && method != "HEAD" {
+        write_http_response(&mut write, "405 Method Not Allowed", "text/plain; charset=utf-8", b"tylko GET").await;
+        return;
+    }
+
+    match path {
+        "/" | "/index.html" => {
+            let body = if method == "HEAD" { &[][..] } else { DASHBOARD_HTML.as_bytes() };
+            write_http_response(&mut write, "200 OK", "text/html; charset=utf-8", body).await;
+        }
+        "/api/state" => {
+            let payload = serde_json::to_vec(&build_web_state(&shared).await).unwrap_or_else(|_| b"{}".to_vec());
+            let body = if method == "HEAD" { &[][..] } else { payload.as_slice() };
+            write_http_response(&mut write, "200 OK", "application/json; charset=utf-8", body).await;
+        }
+        _ => {
+            write_http_response(&mut write, "404 Not Found", "text/plain; charset=utf-8", b"404").await;
+        }
+    }
+}
+
 /// Obsługuje nakładki do chwili, gdy zakończy się `shutdown`. Potem usuwa plik gniazda.
 ///
 /// Musi działać w `tokio::task::LocalSet`: silnik nie jest współdzielony między wątkami.
@@ -203,8 +484,31 @@ pub async fn serve(
     ready: impl FnOnce(),
     shutdown: impl Future<Output = ()>,
 ) -> Result<(), ServeError> {
+    serve_with_web(engine, path, None, |_| ready(), shutdown).await
+}
+
+/// Jak [`serve`], ale z opcjonalnym lokalnym serwerem WWW (`web = Some(addr)`),
+/// udostępniającym żywy graf pamięci 2D/3D oraz audytor `outbound.log`.
+pub async fn serve_with_web(
+    engine: Engine,
+    path: &Path,
+    web: Option<SocketAddr>,
+    ready: impl FnOnce(Option<SocketAddr>),
+    shutdown: impl Future<Output = ()>,
+) -> Result<(), ServeError> {
     let listener = bind(path)?;
-    ready();
+    let web_listener = match web {
+        Some(addr) => match TcpListener::bind(addr).await {
+            Ok(tcp) => Some(tcp),
+            Err(source) => {
+                let _ = std::fs::remove_file(path);
+                return Err(ServeError::WebBind { addr, source });
+            }
+        },
+        None => None,
+    };
+    let bound_web = web_listener.as_ref().and_then(|l| l.local_addr().ok());
+    ready(bound_web);
     let shared = Rc::new(Shared { engine: Mutex::new(engine), registry: Rc::default() });
     tokio::pin!(shutdown);
     loop {
@@ -218,6 +522,14 @@ pub async fn serve(
                     let _ = std::fs::remove_file(path);
                     return Err(ServeError::Io { path: path.to_path_buf(), source });
                 }
+            },
+            web_accepted = async {
+                match &web_listener {
+                    Some(tcp) => tcp.accept().await,
+                    None => std::future::pending().await,
+                }
+            } => if let Ok((stream, _)) = web_accepted {
+                tokio::task::spawn_local(web_connection(shared.clone(), stream));
             },
         }
     }
@@ -416,5 +728,79 @@ mod tests {
         tokio::task::LocalSet::new().block_on(&runtime, async {
             bind(&socket).unwrap();
         });
+    }
+
+    #[test]
+    fn web_dashboard_serves_html_live_graph_and_outbound_audit() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine_home = dir.path().to_path_buf();
+        std::fs::create_dir_all(&engine_home).unwrap();
+        std::fs::write(
+            engine_home.join("outbound.log"),
+            "{\"ts\":1700000001,\"alias\":\"local\",\"model\":\"qwen3:8b\",\"cloud\":false,\"purpose\":\"memory\",\"query\":\"test lokalny\"}\n\
+             {\"ts\":1700000002,\"alias\":\"claude\",\"model\":\"claude-sonnet\",\"cloud\":true,\"query\":\"[VEIL:EMAIL_123456]\",\"context\":\"fakty\",\"veil\":{\"total\":2,\"secret\":1,\"email\":1}}\n",
+        )
+        .unwrap();
+
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let (addr_tx, addr_rx) = std::sync::mpsc::channel::<SocketAddr>();
+        let socket = crate::socket_path(&engine_home);
+        let socket_for_thread = socket.clone();
+        let thread = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            let local = tokio::task::LocalSet::new();
+            local.block_on(&runtime, async {
+                let engine = Engine::open(&engine_home).unwrap();
+                let bind_addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+                serve_with_web(
+                    engine,
+                    &socket_for_thread,
+                    Some(bind_addr),
+                    |bound| {
+                        addr_tx.send(bound.unwrap()).unwrap();
+                    },
+                    async {
+                        let _ = stopped.await;
+                    },
+                )
+                .await
+                .unwrap();
+            });
+        });
+
+        let web_addr = addr_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        let mut cli = Client::connect(&socket, json!({ "name": "cli" })).unwrap().0;
+        cli.call("memory.fact", json!({ "subject": "COMES", "relation": "written_in", "object": "Rust", "object_kind": "Tech" }))
+            .unwrap();
+
+        let http_get = |req: &str| -> String {
+            let mut tcp = std::net::TcpStream::connect(web_addr).unwrap();
+            tcp.write_all(req.as_bytes()).unwrap();
+            let mut resp = String::new();
+            std::io::Read::read_to_string(&mut tcp, &mut resp).unwrap();
+            resp
+        };
+
+        let html = http_get("GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+        assert!(html.starts_with("HTTP/1.1 200 OK") && html.contains("COMES · Local Observatory"), "{html}");
+
+        let state_raw = http_get("GET /api/state HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+        assert!(state_raw.starts_with("HTTP/1.1 200 OK"), "{state_raw}");
+        let (_, body) = state_raw.split_once("\r\n\r\n").unwrap();
+        let state: Value = serde_json::from_str(body).unwrap();
+        assert_eq!(state["outbound"]["stats"]["total"], 2);
+        assert_eq!(state["outbound"]["stats"]["local"], 1);
+        assert_eq!(state["outbound"]["stats"]["cloud"], 1);
+        assert_eq!(state["outbound"]["stats"]["veiled_calls"], 1);
+        assert_eq!(state["outbound"]["stats"]["veiled_items"], 2);
+        assert_eq!(state["outbound"]["entries"][0]["veil"]["total"], 2);
+        assert!(state["graph"]["nodes"].as_array().unwrap().iter().any(|n| n["name"] == "Rust"));
+        assert!(state["surfaces"].as_array().unwrap().iter().any(|s| s["name"] == "cli"));
+
+        let bad = http_get("POST /api/state HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+        assert!(bad.starts_with("HTTP/1.1 405"));
+
+        let _ = stop.send(());
+        thread.join().unwrap();
     }
 }

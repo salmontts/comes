@@ -20,7 +20,7 @@ use serde_json::{json, Value};
 
 use crate::clock;
 use crate::engine::{tag_message, Said};
-use crate::modules::{arg, required, tool, Ctx, Env, Exchange, Job, Plugins, ToolOutcome};
+use crate::modules::{arg, required, tool, worktree, Ctx, DreamModule, Env, Exchange, Job, Plugins, ToolOutcome};
 use crate::Engine;
 
 /// Ile razy model może wywołać narzędzia w jednej turze, zanim musi odpowiedzieć tekstem.
@@ -47,6 +47,9 @@ Komendy:
   /split <model>               drugie, niezależne okno obok
   /talk <model>                drugie okno; modele rozmawiają ze sobą (/next: kolejna runda)
   /group <a> <b> ...           wszyscy odpowiadają po kolei w jednym oknie
+  /council [a+b] <pytanie>     równoległa narada kilku modeli na wspólnej pamięci + synteza werdyktu
+  /arena [a+b] [--verify <cmd>] <zadanie>  pojedynek modeli w izolowanych git worktree + Seatbelt testy + werdykt
+  /dream                       cykl snu pamięci: audyt sprzeczności, synteza wglądów (Insight) i poranny Digest
   /single                      powrót do jednego rozmówcy
   @<nazwa> <treść>             wiadomość tylko do jednego modelu
   /memory [pytanie]            stan pamięci albo szukanie w niej
@@ -285,6 +288,8 @@ pub struct Session {
     earlier: Vec<Earlier>,
     /// Wtyczki, których rozruch zawiódł. Nie próbujemy go przy każdej wypowiedzi od nowa.
     unprepared: Vec<String>,
+    /// Katalog roboczy sesji (dla `/arena` i narzędzi plików).
+    cwd: PathBuf,
 }
 
 /// Zakończona tura w postaci, która może poczekać na pracę w tle.
@@ -299,6 +304,7 @@ fn provider_kind(spoken: &str) -> Option<ProviderKind> {
         "gemini" | "google" => Some(ProviderKind::Gemini),
         "anthropic" | "claude" => Some(ProviderKind::Anthropic),
         "ollama" | "local" | "lokalny" => Some(ProviderKind::Ollama),
+        "openai" | "gpt" => Some(ProviderKind::Openai),
         _ => None,
     }
 }
@@ -308,6 +314,7 @@ fn provider_name(kind: ProviderKind) -> &'static str {
         ProviderKind::Anthropic => "anthropic",
         ProviderKind::Gemini => "gemini",
         ProviderKind::Ollama => "ollama",
+        ProviderKind::Openai => "openai",
     }
 }
 
@@ -340,7 +347,7 @@ impl Session {
         Self {
             layout: Layout::Single(engine.config().default_model.clone()),
             transcript: Vec::new(),
-            plugins: Plugins::load(Env { home: engine.home().map(PathBuf::from), cwd }, reserved),
+            plugins: Plugins::load(Env { home: engine.home().map(PathBuf::from), cwd: cwd.clone() }, reserved),
             models_block: None,
             id: None,
             dirty: false,
@@ -349,6 +356,7 @@ impl Session {
             waiting: VecDeque::new(),
             earlier: Vec::new(),
             unprepared: Vec::new(),
+            cwd,
         }
     }
 
@@ -555,6 +563,14 @@ impl Session {
             ("split", _) => self.split(engine, rest, false),
             ("talk", _) => self.split(engine, rest, true),
             ("group" | "grupa", members) => self.group(engine, members),
+            ("council" | "narada", []) => need("pytanie (opcjonalnie ze składem, np. /council local+claude Które rozwiązanie wybrać?)"),
+            ("council" | "narada", _) => return self.council(engine, rest, sink).await,
+            ("arena", []) => need("zadanie kodowe (np. /arena a+b --verify \"cargo test\" Napraw parser)"),
+            ("arena", _) => return self.arena(engine, rest, sink).await,
+            ("dream" | "sen", words) => {
+                let dry_run = matches!(words, ["--dry-run" | "dry"]);
+                DreamModule::run_dream(engine, !dry_run, Some(sink)).await
+            }
             ("single", _) => Ok(self.single(engine)),
             ("next" | "dalej", _) => {
                 if !matches!(self.layout, Layout::Split { linked: true, .. }) {
@@ -695,6 +711,503 @@ impl Session {
         self.dirty = true;
         self.models_block = None;
         Ok(format!("Utworzono: {}.", self.layout.describe()))
+    }
+
+    /// Wyznacza skład narady `/council` oraz właściwe pytanie użytkownika.
+    async fn parse_council_input(&self, engine: &Engine, rest: &str) -> Result<(Vec<String>, String), String> {
+        // Wariant 1: `/council a+b+c pytanie`
+        if let Some((first, tail)) = rest.split_once(char::is_whitespace) {
+            if first.contains('+') || first.contains(',') {
+                let mut panel = Vec::new();
+                for token in first.split(['+', ',']).map(str::trim).filter(|t| !t.is_empty()) {
+                    let alias = Self::resolve(engine, token)?;
+                    if !panel.contains(&alias) {
+                        panel.push(alias);
+                    }
+                }
+                let q = tail.trim();
+                if panel.len() >= 2 && !q.is_empty() {
+                    return Ok((panel, q.to_string()));
+                }
+            }
+        }
+        // Wariant 2: `/council a, b: pytanie`
+        if let Some((left, right)) = rest.split_once(':') {
+            let candidates: Vec<&str> = left.split([',', '+', ' ']).map(str::trim).filter(|t| !t.is_empty()).collect();
+            if candidates.len() >= 2 && candidates.iter().all(|c| engine.config().resolve_model(c).is_some()) && !right.trim().is_empty() {
+                let mut panel = Vec::new();
+                for c in candidates {
+                    let alias = Self::resolve(engine, c)?;
+                    if !panel.contains(&alias) {
+                        panel.push(alias);
+                    }
+                }
+                if panel.len() >= 2 {
+                    return Ok((panel, right.trim().to_string()));
+                }
+            }
+        }
+
+        // Wariant 3: bieżący układ wielomodelowy albo wszystkie gotowe modele.
+        let current: Vec<String> = self.layout.members().into_iter().map(String::from).collect();
+        if current.len() >= 2 {
+            return Ok((current, rest.trim().to_string()));
+        }
+        let mut ready = Vec::new();
+        for alias in engine.config().models.keys() {
+            if matches!(engine.model_readiness(alias).await, Ok(Readiness::Ready)) && !ready.contains(alias) {
+                ready.push(alias.clone());
+            }
+        }
+        if ready.len() < 2 {
+            return Err(
+                "Narada (/council) wymaga co najmniej dwóch gotowych modeli (albo wskaż je wprost: /council model1+model2 <pytanie>)."
+                    .into(),
+            );
+        }
+        Ok((ready, rest.trim().to_string()))
+    }
+
+    /// `/council`: równoległe, niezależne odpytanie kilku modeli na wspólnym kontekście z grafu
+    /// pamięci + automatyczna synteza zgody, rozbieżności i werdyktu.
+    async fn council(&mut self, engine: &mut Engine, rest: &str, sink: &mut dyn SessionSink) {
+        let (panel, question) = match self.parse_council_input(engine, rest).await {
+            Ok(parsed) => parsed,
+            Err(message) => return sink.event(Event::Error { author: None, message }),
+        };
+        let start_idx = self.transcript.len();
+        self.push_user(engine, question.clone(), None, None);
+        let brief = self.briefing(engine, &question, sink).await;
+        let (shown, last_standing) = self.shown(engine);
+        let fresh = fresh_context(&brief, &shown);
+        let standing = self.standing(engine);
+        if let Some(said) = self.transcript.last_mut().filter(|said| said.by_user) {
+            said.context = fresh;
+            if last_standing.as_deref() != Some(standing.as_str()) {
+                said.standing = standing;
+            }
+            self.dirty = true;
+        }
+
+        sink.event(Event::Notice(format!("Narada równoległa: {}.", panel.join(" + "))));
+        sink.event(Event::Status(format!("narada: {} odpowiadają równolegle", panel.join(", "))));
+
+        // Przygotowujemy niezależne zapytania z tej samej migawki pamięci (brak efektu owczego pędu).
+        let mut tasks = Vec::with_capacity(panel.len());
+        for alias in &panel {
+            let (history, user, preamble) = self.view_for(engine, alias);
+            let council_note = match preamble {
+                Some(p) => format!("{p}\n\nBierzesz udział w równoległej naradzie (/council). Przedstaw zwięźle własne, niezależne stanowisko techniczne, konkretne argumenty i ryzyka."),
+                None => "Bierzesz udział w równoległej naradzie (/council). Przedstaw zwięźle własne, niezależne stanowisko techniczne, konkretne argumenty i ryzyka.".into(),
+            };
+            let system = self.system_for(engine, alias, Some(council_note)).await;
+            let request = ChatRequest {
+                system: Some(system),
+                history,
+                user,
+                followup: Vec::new(),
+                tools: Vec::new(),
+                max_tokens: ANSWER_MAX_TOKENS,
+                quick: false,
+                cache: true,
+            };
+            match engine.spawn_complete(alias, request) {
+                Ok((cloud, handle)) => tasks.push((alias.clone(), cloud, handle)),
+                Err(e) => sink.event(Event::Error { author: Some(alias.clone()), message: e.to_string() }),
+            }
+        }
+
+        let mut opinions: Vec<(String, String)> = Vec::new();
+        for (alias, cloud, handle) in tasks {
+            match handle.await {
+                Ok((Ok(resp), elapsed)) => {
+                    let text = if resp.text.trim().is_empty() { "(brak stanowiska)".to_string() } else { resp.text };
+                    self.push(Utterance { author: alias.clone(), text: text.clone(), ..Default::default() });
+                    sink.event(Event::Reply {
+                        author: alias.clone(),
+                        text: text.clone(),
+                        model: resp.model,
+                        cloud,
+                        input_tokens: resp.input_tokens,
+                        output_tokens: resp.output_tokens,
+                        cached_tokens: resp.cached_tokens,
+                        elapsed,
+                    });
+                    opinions.push((alias, text));
+                }
+                Ok((Err(e), _)) => sink.event(Event::Error { author: Some(alias), message: e.to_string() }),
+                Err(e) => sink.event(Event::Error { author: Some(alias), message: format!("zadanie narady przerwane: {e}") }),
+            }
+        }
+
+        // Automatyczna synteza werdyktu i różnic, gdy mamy co najmniej dwa stanowiska.
+        if opinions.len() >= 2 {
+            let chair = self
+                .layout
+                .members()
+                .first()
+                .copied()
+                .filter(|m| opinions.iter().any(|(a, _)| a == *m))
+                .map(String::from)
+                .unwrap_or_else(|| opinions[0].0.clone());
+            let author_label = format!("{chair} · werdykt");
+            sink.event(Event::Speaking { author: author_label.clone() });
+
+            let gathered: Vec<String> = opinions.iter().map(|(a, t)| tag_message(a, t, false)).collect();
+            let synth_system = "Jesteś moderatorem narady modeli w systemie COMES. Otrzymujesz pytanie użytkownika oraz niezależne \
+                odpowiedzi modeli zebrane równolegle na tej samej pamięci grafowej.\n\
+                Przygotuj zwięzłą syntezę w języku pytania:\n\
+                1. Krótką tabelę Markdown porównującą stanowiska modeli (Model | Stanowisko | Kluczowy argument / ryzyko).\n\
+                2. **Punkty wspólne** i **kluczowe rozbieżności** (gdzie jeden model wyłapał coś, co pominął drugi).\n\
+                3. **Werdykt**: konkretną rekomendację wykonawczą."
+                .to_string();
+            let synth_user = format!("Pytanie użytkownika:\n{question}\n\nNiezależne stanowiska modeli:\n{}", gathered.join("\n\n"));
+            let synth_req = ChatRequest {
+                system: Some(synth_system),
+                user: synth_user,
+                max_tokens: ANSWER_MAX_TOKENS,
+                quick: false,
+                cache: false,
+                ..Default::default()
+            };
+            let synth_start = Instant::now();
+            let (pieces, mut incoming) = tokio::sync::mpsc::unbounded_channel::<String>();
+            let outcome = {
+                let call = engine.complete(&chair, &synth_req, pieces);
+                tokio::pin!(call);
+                loop {
+                    tokio::select! {
+                        biased;
+                        Some(delta) = incoming.recv() => sink.event(Event::Delta { author: author_label.clone(), text: delta }),
+                        done = &mut call => break done,
+                    }
+                }
+            };
+            while let Ok(delta) = incoming.try_recv() {
+                sink.event(Event::Delta { author: author_label.clone(), text: delta });
+            }
+            match outcome {
+                Ok((resp, cloud)) => {
+                    let text = if resp.text.trim().is_empty() { "(brak werdyktu)".to_string() } else { resp.text };
+                    self.push(Utterance { author: author_label.clone(), text: text.clone(), ..Default::default() });
+                    sink.event(Event::Reply {
+                        author: author_label,
+                        text,
+                        model: resp.model,
+                        cloud,
+                        input_tokens: resp.input_tokens,
+                        output_tokens: resp.output_tokens,
+                        cached_tokens: resp.cached_tokens,
+                        elapsed: synth_start.elapsed(),
+                    });
+                }
+                Err(e) => sink.event(Event::Error { author: Some(author_label), message: e.to_string() }),
+            }
+        }
+
+        self.save(engine);
+        let fresh_turns = self.transcript.get(start_idx..).unwrap_or_default();
+        let finished = Finished {
+            ctx: self.ctx(),
+            said: fresh_turns.iter().filter(|u| !u.tool_log).map(|u| (u.author.clone(), u.text.clone(), u.by_user)).collect(),
+            tools: Vec::new(),
+        };
+        self.waiting.push_back(finished);
+        self.start_background(engine);
+    }
+
+    /// Wyciąga opcjonalne `--verify "..."` z polecenia `/arena`.
+    fn split_arena_verify(rest: &str) -> (Option<String>, String) {
+        let trimmed = rest.trim();
+        let Some(pos) = trimmed.find("--verify") else {
+            return (None, trimmed.to_string());
+        };
+        let before = trimmed[..pos].trim();
+        let after = trimmed[pos + "--verify".len()..].trim_start();
+        if let Some(quoted) = after.strip_prefix('"') {
+            if let Some(end_q) = quoted.find('"') {
+                let cmd = quoted[..end_q].trim().to_string();
+                let tail = quoted[end_q + 1..].trim();
+                let joined = format!("{before} {tail}").trim().to_string();
+                return ((!cmd.is_empty()).then_some(cmd), joined);
+            }
+        }
+        if let Some(quoted) = after.strip_prefix('\'') {
+            if let Some(end_q) = quoted.find('\'') {
+                let cmd = quoted[..end_q].trim().to_string();
+                let tail = quoted[end_q + 1..].trim();
+                let joined = format!("{before} {tail}").trim().to_string();
+                return ((!cmd.is_empty()).then_some(cmd), joined);
+            }
+        }
+        let (cmd, tail) = after.split_once(char::is_whitespace).unwrap_or((after, ""));
+        let joined = format!("{before} {}", tail.trim()).trim().to_string();
+        ((!cmd.trim().is_empty()).then(|| cmd.trim().to_string()), joined)
+    }
+
+    /// Zbiera skrócony spis plików w repozytorium (plus podgląd małych plików wspomnianych w zadaniu),
+    /// żeby zawodnicy w `/arena` znali dokładne ścieżki i kontekst kodu.
+    fn arena_repo_context(repo: &std::path::Path, task: &str) -> String {
+        let out = std::process::Command::new("git")
+            .args(["ls-files"])
+            .current_dir(repo)
+            .output();
+        let files: Vec<String> = match out {
+            Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .take(120)
+                .map(String::from)
+                .collect(),
+            _ => Vec::new(),
+        };
+        let mut ctx = format!("Pliki w repozytorium ({}):\n{}", repo.display(), files.join("\n"));
+        let task_lower = task.to_lowercase();
+        let mut budget = 10_000usize;
+        for rel in &files {
+            let file_name = std::path::Path::new(rel)
+                .file_name()
+                .map(|n| n.to_string_lossy().to_lowercase())
+                .unwrap_or_default();
+            if (!file_name.is_empty() && task_lower.contains(&file_name)) || files.len() <= 4 {
+                if let Ok(content) = std::fs::read_to_string(repo.join(rel)) {
+                    if content.len() <= budget {
+                        budget -= content.len();
+                        ctx.push_str(&format!("\n\n--- Plik: {rel} ---\n{content}"));
+                    }
+                }
+            }
+        }
+        ctx
+    }
+
+    /// `/arena`: równoległy pojedynek inżynieryjny modeli w odizolowanych `git worktree` pod Seatbelt.
+    async fn arena(&mut self, engine: &mut Engine, rest: &str, sink: &mut dyn SessionSink) {
+        let (explicit_verify, cleaned) = Self::split_arena_verify(rest);
+        let (panel, task) = match self.parse_council_input(engine, &cleaned).await {
+            Ok(parsed) => parsed,
+            Err(message) => return sink.event(Event::Error { author: None, message }),
+        };
+        let Some(repo) = worktree::git_toplevel(&self.cwd) else {
+            return sink.event(Event::Error {
+                author: None,
+                message: format!(
+                    "Arena (/arena) wymaga repozytorium Git z co najmniej jednym commitem (bieżący katalog {} nie jest repozytorium Git).",
+                    self.cwd.display()
+                ),
+            });
+        };
+
+        let verify_cmd = explicit_verify.or_else(|| {
+            if repo.join("Cargo.toml").exists() {
+                Some("cargo check --quiet".to_string())
+            } else if repo.join("pytest.ini").exists() || repo.join("pyproject.toml").exists() {
+                Some("python3 -m unittest discover".to_string())
+            } else {
+                None
+            }
+        });
+
+        let start_idx = self.transcript.len();
+        self.push_user(engine, format!("[ARENA] {task}"), None, None);
+        let repo_ctx = Self::arena_repo_context(&repo, &task);
+        let verify_label = verify_cmd.as_deref().unwrap_or("brak (tylko git diff)");
+        sink.event(Event::Notice(format!(
+            "Arena inżynieryjna: {} · izolowane git worktree + Seatbelt (weryfikacja: {verify_label}).",
+            panel.join(" vs ")
+        )));
+        sink.event(Event::Status(format!("arena: {} przygotowują łatki równolegle", panel.join(", "))));
+
+        let arena_prompt = format!(
+            "Bierzesz udział w pojedynku inżynieryjnym (/arena) w systemie COMES.\n\
+             Twoja propozycja zostanie nałożona w odizolowanym `git worktree` i przetestowana w piaskownicy Seatbelt (`{verify_label}`).\n\
+             Zwróć WYŁĄCZNIE poprawny obiekt JSON w postaci:\n\
+             {{\"rationale\": \"krótkie uzasadnienie techniczne (1-3 zdania)\", \"changes\": [{{\"path\": \"ścieżka/względna\", \"search\": \"dokładny istniejący fragment\", \"replace\": \"nowy fragment\"}}]}}\n\
+             Dla nowego pliku albo pełnego nadpisania podaj {{\"path\": \"...\", \"content\": \"pełna treść pliku\"}}.\n\n\
+             Kontekst repozytorium:\n{repo_ctx}"
+        );
+
+        let mut tasks = Vec::with_capacity(panel.len());
+        for alias in &panel {
+            let (history, user, _) = self.view_for(engine, alias);
+            let system = self.system_for(engine, alias, Some(arena_prompt.clone())).await;
+            let request = ChatRequest {
+                system: Some(system),
+                history,
+                user,
+                followup: Vec::new(),
+                tools: Vec::new(),
+                max_tokens: ANSWER_MAX_TOKENS,
+                quick: false,
+                cache: false,
+            };
+            match engine.spawn_complete(alias, request) {
+                Ok((cloud, handle)) => tasks.push((alias.clone(), cloud, handle)),
+                Err(e) => sink.event(Event::Error { author: Some(alias.clone()), message: e.to_string() }),
+            }
+        }
+
+        let comes_home = engine.home().map(PathBuf::from);
+        let mut runs: Vec<(worktree::WorktreeRun, worktree::ArenaProposal)> = Vec::new();
+        for (alias, cloud, handle) in tasks {
+            match handle.await {
+                Ok((Ok(resp), llm_elapsed)) => match worktree::parse_proposal(&resp.text) {
+                    Ok(proposal) => {
+                        sink.event(Event::Status(format!("arena: testowanie łatki {alias} w git worktree")));
+                        match worktree::evaluate_in_worktree(
+                            &repo,
+                            comes_home.as_deref(),
+                            &alias,
+                            &proposal,
+                            verify_cmd.as_deref(),
+                            Duration::from_secs(90),
+                        )
+                        .await
+                        {
+                            Ok(run) => {
+                                let badge = match (run.verify_ran, run.verify_ok) {
+                                    (true, true) => "PASS (zielone testy w Seatbelt)",
+                                    (true, false) => "FAIL (testy oblane w Seatbelt)",
+                                    (false, true) => "DIFF OK (bez testu)",
+                                    (false, false) => "BŁĄD ŁATKI",
+                                };
+                                let mut summary = format!("**Status:** {badge}\n**Uzasadnienie:** {}\n", run.rationale);
+                                if !run.patch_errors.is_empty() {
+                                    summary.push_str(&format!("**Błędy nakładania:** {}\n", run.patch_errors.join("; ")));
+                                }
+                                if !run.git_diff.is_empty() {
+                                    summary.push_str(&format!("\n```diff\n{}\n```\n", run.git_diff));
+                                }
+                                if run.verify_ran && !run.verify_output.is_empty() {
+                                    summary.push_str(&format!("\n**Wyjście weryfikacji:**\n```text\n{}\n```", run.verify_output));
+                                }
+                                let author_tag = format!("{alias} · worktree");
+                                self.push(Utterance { author: author_tag.clone(), text: summary.clone(), ..Default::default() });
+                                sink.event(Event::Reply {
+                                    author: author_tag,
+                                    text: summary,
+                                    model: resp.model,
+                                    cloud,
+                                    input_tokens: resp.input_tokens,
+                                    output_tokens: resp.output_tokens,
+                                    cached_tokens: resp.cached_tokens,
+                                    elapsed: llm_elapsed + run.elapsed,
+                                });
+                                runs.push((run, proposal));
+                            }
+                            Err(e) => sink.event(Event::Error { author: Some(alias), message: e }),
+                        }
+                    }
+                    Err(parse_err) => sink.event(Event::Error {
+                        author: Some(alias),
+                        message: format!("{parse_err} (odpowiedź: {})", resp.text.chars().take(200).collect::<String>()),
+                    }),
+                },
+                Ok((Err(e), _)) => sink.event(Event::Error { author: Some(alias), message: e.to_string() }),
+                Err(e) => sink.event(Event::Error { author: Some(alias), message: format!("zadanie areny przerwane: {e}") }),
+            }
+        }
+
+        if runs.is_empty() {
+            self.save(engine);
+            return;
+        }
+
+        // Wybór zwycięzcy: pierwszeństwo mają zielone testy i niepusty diff.
+        let mut winner_idx = runs
+            .iter()
+            .position(|(r, _)| r.verify_ok && !r.applied_files.is_empty())
+            .unwrap_or(0);
+
+        if runs.len() >= 2 {
+            let judge = self.layout.members()[0].to_string();
+            let judge_label = format!("{judge} · sędzia areny");
+            sink.event(Event::Speaking { author: judge_label.clone() });
+
+            let dossiers: Vec<String> = runs
+                .iter()
+                .map(|(r, _)| {
+                    format!(
+                        "=== Zawodnik: {} ===\nTesty OK: {}\nPliki: {}\nUzasadnienie: {}\nDiff:\n{}\nWyjście testów:\n{}",
+                        r.alias,
+                        r.verify_ok,
+                        r.applied_files.join(", "),
+                        r.rationale,
+                        r.git_diff,
+                        r.verify_output
+                    )
+                })
+                .collect();
+
+            let judge_sys = "Jesteś sędzią pojedynku inżynieryjnego (/arena) w COMES. Oceniasz rzeczywiste `git diff` oraz wyniki testów \
+                z piaskownicy Seatbelt.\n\
+                1. Przedstaw krótką tabelę Markdown (Zawodnik | Wynik testów | Jakość łatki i ryzyka).\n\
+                2. Wskaż jednoznacznie zwycięzcę w linii `ZWYCIĘZCA: <alias>` (wygrywać może wyłącznie łatka z zielonymi testami, jeśli taka jest)."
+                .to_string();
+            let judge_req = ChatRequest {
+                system: Some(judge_sys),
+                user: format!("Zadanie:\n{task}\n\nWyniki z worktree:\n{}", dossiers.join("\n\n")),
+                max_tokens: ANSWER_MAX_TOKENS,
+                ..Default::default()
+            };
+            let judge_start = Instant::now();
+            let (tx, _rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+            if let Ok((resp, cloud)) = engine.complete(&judge, &judge_req, tx).await {
+                for (idx, (r, _)) in runs.iter().enumerate() {
+                    if r.verify_ok && resp.text.to_lowercase().contains(&format!("zwycięzca: {}", r.alias.to_lowercase())) {
+                        winner_idx = idx;
+                        break;
+                    }
+                }
+                self.push(Utterance { author: judge_label.clone(), text: resp.text.clone(), ..Default::default() });
+                sink.event(Event::Reply {
+                    author: judge_label,
+                    text: resp.text,
+                    model: resp.model,
+                    cloud,
+                    input_tokens: resp.input_tokens,
+                    output_tokens: resp.output_tokens,
+                    cached_tokens: resp.cached_tokens,
+                    elapsed: judge_start.elapsed(),
+                });
+            }
+        }
+
+        let (winner_run, winner_proposal) = &runs[winner_idx];
+        if winner_run.verify_ok && !winner_run.applied_files.is_empty() {
+            let question = format!(
+                "Nałożyć zwycięską łatkę od \"{}\" na główne drzewo robocze {}? (pliki: {})",
+                winner_run.alias,
+                repo.display(),
+                winner_run.applied_files.join(", ")
+            );
+            if sink.confirm(&question).await {
+                let (applied, errs) = worktree::apply_patches(&repo, &winner_proposal.changes);
+                if errs.is_empty() {
+                    sink.event(Event::Notice(format!(
+                        "Nałożono zwycięską łatkę ({}) na repozytorium: {}.",
+                        winner_run.alias,
+                        applied.join(", ")
+                    )));
+                } else {
+                    sink.event(Event::Error {
+                        author: None,
+                        message: format!("Część zmian nie weszła na główne repozytorium: {}", errs.join("; ")),
+                    });
+                }
+            }
+        }
+
+        self.save(engine);
+        let fresh_turns = self.transcript.get(start_idx..).unwrap_or_default();
+        let finished = Finished {
+            ctx: self.ctx(),
+            said: fresh_turns.iter().filter(|u| !u.tool_log).map(|u| (u.author.clone(), u.text.clone(), u.by_user)).collect(),
+            tools: Vec::new(),
+        };
+        self.waiting.push_back(finished);
+        self.start_background(engine);
     }
 
     fn single(&mut self, engine: &Engine) -> String {

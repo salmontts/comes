@@ -1,0 +1,8 @@
+# Zadania benchmarku: jedno na linię, # to komentarz. Tylko zadania bez skutków ubocznych:
+# Hermes biegnie z --yolo (bez pytań o zgodę), a katalog roboczy to scripts/bench/results/work.
+Cześć! Odpowiedz jednym zdaniem: kim jesteś?
+Co o mnie wiesz? Wypisz najważniejsze fakty w punktach.
+Ile to jest 17 * 23? Podaj sam wynik.
+Wypisz pliki w bieżącym katalogu i powiedz w jednym zdaniu, co tam jest.
+Napisz w Pythonie funkcję, która sprawdza, czy słowo jest palindromem. Sam kod, bez wyjaśnień.
+Streść w trzech punktach, nad jakimi projektami ostatnio pracowałem.

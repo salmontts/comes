@@ -45,7 +45,7 @@ enum Arg {
 }
 
 /// Komendy pokazywane w palecie po wpisaniu `/`.
-const COMMANDS: [(&str, Arg, &str); 23] = [
+const COMMANDS: [(&str, Arg, &str); 26] = [
     ("/model", Arg::Model, "zmienia rozmówcę, rozmowa trwa dalej"),
     ("/models", Arg::None, "modele i ich stan"),
     ("/new", Arg::Model, "nowa, pusta rozmowa"),
@@ -58,6 +58,9 @@ const COMMANDS: [(&str, Arg, &str); 23] = [
     ("/talk", Arg::Model, "drugie okno, modele rozmawiają ze sobą"),
     ("/next", Arg::None, "kolejna runda rozmowy modeli"),
     ("/group", Arg::Model, "kilka modeli w jednym oknie"),
+    ("/council", Arg::None, "równoległa narada modeli + synteza werdyktu"),
+    ("/arena", Arg::None, "pojedynek modeli w git worktree + testy Seatbelt"),
+    ("/dream", Arg::None, "cykl snu pamięci: audyt sprzeczności, Insight i Digest"),
     ("/single", Arg::None, "powrót do jednego rozmówcy"),
     ("/memory", Arg::Memory, "pamięć: stan, szukanie, model pamięci"),
     ("/modules", Arg::None, "to samo co /plugins"),
